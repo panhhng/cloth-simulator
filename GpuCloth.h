@@ -99,6 +99,22 @@ public:
 
     void setWindVelocity(const Vec3 &w) { wind = w; }
 
+    // Changes the physical parameters live (e.g. a fabric preset). The
+    // self-collision thickness is kept from construction.
+    void setParams(const ClothParams &p);
+
+    // Grabbing: a small patch around particle `index` follows `target`
+    // (interpolated across the substeps of each update) until release(). Its
+    // motion carries over on release, so the cloth can be thrown.
+    void grab(int index, const Vec3 &target);
+    void release();
+    int grabbedIndex() const { return grabIndex; }
+
+    // Cuts every spring that crosses the screen-space segment (x0,y0)-(x1,y1),
+    // in pixels with y up, for the given view-projection matrix and viewport.
+    void cut(const float viewProj[16], float viewportW, float viewportH,
+             float x0, float y0, float x1, float y1);
+
     // Pins (or releases) a particle. Fixed particles never move.
     void setFixed(int row, int col, bool fixed);
 
@@ -133,6 +149,10 @@ private:
     float thickness;
     float spacing;
 
+    int grabIndex = -1;
+    Vec3 grabFrom = {0, 0, 0}; // target at the start of the next update
+    Vec3 grabTo = {0, 0, 0};   // latest target
+
     // Ping-pong state. Positions and velocities flip independently, so each
     // has its own index of the buffer holding the latest values.
     GLuint posBuf[2];
@@ -143,6 +163,7 @@ private:
 
     GLuint initPosBuf; // rest-state positions, used to derive spring rest lengths
     GLuint brokenBuf;  // per-particle bitmask of torn springs
+    GLuint grabOffsetBuf; // per-particle offset from the grab point; w = 1 if grabbed
     GLuint vertexBuf;  // render output: 6 vertices per quad, {vec4 pos, vec4 normal}
 
     // Self-collision spatial hash: fixed-size buckets of particle indices.
@@ -153,6 +174,7 @@ private:
     GLuint predictProgram;
     GLuint solveProgram;
     GLuint stretchProgram;
+    GLuint cutProgram;
     GLuint meshProgram;
     GLuint hashProgram;
     GLuint selfProgram;
