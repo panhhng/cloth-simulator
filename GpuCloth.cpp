@@ -301,7 +301,9 @@ void main()
 )GLSL";
 
 // ---------------------------------------------------------------------------
-// Mesh build: one thread per quad, writes 6 vertices with flat normals.
+// Mesh build: one thread per quad, writes 6 vertices with smooth normals.
+// pos.w and normal.w carry the (u, v) texture coordinates: the particle's
+// rest-state position on the cloth, in metres.
 // Triangles with an over-stretched edge collapse to a point so they are not
 // drawn (the same test as isTriangleValid in the old renderer).
 // ---------------------------------------------------------------------------
@@ -316,6 +318,7 @@ layout(std430, binding = 6) writeonly buffer Mesh { Vertex verts[]; };
 uniform int   uRows;
 uniform int   uCols;
 uniform float uMaxEdge;
+uniform float uSpacing;
 
 vec3 P(int r, int c) { return pos[r * uCols + c].xyz; }
 
@@ -339,9 +342,13 @@ void emitTri(int base, ivec2 ia, ivec2 ib, ivec2 ic)
     bool ok = distance(a, b) < uMaxEdge && distance(b, c) < uMaxEdge && distance(c, a) < uMaxEdge;
     if (!ok) { b = a; c = a; } // collapse torn triangles so they are not drawn
 
-    verts[base + 0] = Vertex(vec4(a, 1.0), vec4(na, 0.0));
-    verts[base + 1] = Vertex(vec4(b, 1.0), vec4(nb, 0.0));
-    verts[base + 2] = Vertex(vec4(c, 1.0), vec4(nc, 0.0));
+    vec2 ta = vec2(ia.y, ia.x) * uSpacing;
+    vec2 tb = vec2(ib.y, ib.x) * uSpacing;
+    vec2 tc = vec2(ic.y, ic.x) * uSpacing;
+
+    verts[base + 0] = Vertex(vec4(a, ta.x), vec4(na, ta.y));
+    verts[base + 1] = Vertex(vec4(b, tb.x), vec4(nb, tb.y));
+    verts[base + 2] = Vertex(vec4(c, tc.x), vec4(nc, tc.y));
 }
 
 void main()
@@ -541,6 +548,7 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
       wind{1.5f, 0.0f, -1.0f}, // light horizontal breeze, m/s
       mass(p.arealDensity * dist * dist),
       thickness(p.thickness > 0.0f ? p.thickness : dist),
+      spacing(dist),
       posCur(0),
       velCur(0)
 {
@@ -773,32 +781,52 @@ void GpuCloth::readBuffer(GLuint buf, std::vector<float> &out) const
 void GpuCloth::readPositions(std::vector<float> &out) const { readBuffer(posBuf[posCur], out); }
 void GpuCloth::readRestPositions(std::vector<float> &out) const { readBuffer(initPosBuf, out); }
 
-void GpuCloth::draw(float maxEdgeLength)
+void GpuCloth::buildMesh(float maxEdgeLength)
 {
+    GLint prevProgram = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+
     glUseProgram(meshProgram);
     glUniform1i(glGetUniformLocation(meshProgram, "uRows"), rows);
     glUniform1i(glGetUniformLocation(meshProgram, "uCols"), cols);
     glUniform1f(glGetUniformLocation(meshProgram, "uMaxEdge"), maxEdgeLength);
+    glUniform1f(glGetUniformLocation(meshProgram, "uSpacing"), spacing);
 
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, vertexBuf);
 
     glDispatchCompute(groupsFor(cols - 1), groupsFor(rows - 1), 1);
     glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
-    glUseProgram(0);
+    glUseProgram(prevProgram);
+}
 
-    // Draw straight from the GPU buffer with the fixed-function pipeline,
-    // so the existing lighting / glColor setup keeps working.
+void GpuCloth::drawMesh(bool fixedFunction) const
+{
+    // Draw straight from the GPU buffer: positions never visit the CPU.
     const GLsizei stride = 8 * sizeof(float);
     glBindBuffer(GL_ARRAY_BUFFER, vertexBuf);
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glEnableClientState(GL_NORMAL_ARRAY);
-    glVertexPointer(3, GL_FLOAT, stride, (const void *)0);
-    glNormalPointer(GL_FLOAT, stride, (const void *)(4 * sizeof(float)));
+
+    if (fixedFunction)
+    {
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_NORMAL_ARRAY);
+        glVertexPointer(3, GL_FLOAT, stride, (const void *)0);
+        glNormalPointer(GL_FLOAT, stride, (const void *)(4 * sizeof(float)));
+        glDrawArrays(GL_TRIANGLES, 0, numQuads * 6);
+        glDisableClientState(GL_NORMAL_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        return;
+    }
+
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, stride, (const void *)0);
+    glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, (const void *)(4 * sizeof(float)));
 
     glDrawArrays(GL_TRIANGLES, 0, numQuads * 6);
 
-    glDisableClientState(GL_NORMAL_ARRAY);
-    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableVertexAttribArray(1);
+    glDisableVertexAttribArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }

@@ -18,7 +18,7 @@ find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(GLUT REQUIRED)
 
-add_executable(OpenGLProject main.cpp GpuCloth.cpp)
+add_executable(OpenGLProject main.cpp GpuCloth.cpp Renderer.cpp)
 
 target_link_libraries(OpenGLProject PRIVATE GLEW::GLEW GLUT::GLUT OpenGL::GL OpenGL::GLU)
 

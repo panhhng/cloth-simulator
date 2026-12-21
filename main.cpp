@@ -7,8 +7,13 @@
 #include <cstring>
 #include <vector>
 #include "GpuCloth.h"
+#include "Renderer.h"
 
 GpuCloth *cloth = nullptr;
+SceneRenderer renderer;
+bool fancy = true; // 'f' toggles between the fabric shader and the classic look
+bool lightOverride = false;
+float overrideLight[3];
 
 // Same physical size as before (~2.4 m and ~0.9 m), at 4x the resolution.
 const float SPACING = 0.025f;
@@ -84,41 +89,19 @@ void init()
     glLightfv(GL_LIGHT0, GL_SPECULAR, specular);
     glLightfv(GL_LIGHT0, GL_POSITION, light_position);
 
+    glEnable(GL_MULTISAMPLE);
+    renderer.init();
+
     cloth = makeSheet();
 }
 
-void renderCloth()
+// Hide triangles stretched past 8x the spacing (torn areas), as before.
+const float MAX_EDGE = SPACING * 8.0f;
+
+// The original look: fixed-function lighting, flat colours, no shadows.
+void renderClassic()
 {
-    glColor3f(0.7, 0.3, 0.3);
-    // Hide triangles stretched past 8x the spacing (torn areas), as before.
-    cloth->draw(SPACING * 8.0f);
-}
-
-void display()
-{
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-
-    gluLookAt(
-        0.0, 0.2, 3.0,
-        0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0);
-
-    glRotatef(25, 1, 0, 0);
-    glRotatef(-25, 0, 1, 0);
-
-    if (isCurtain)
-    {
-        GLfloat light_position[] = {2.0, 1.0, -2.0, 1.0};
-        glLightfv(GL_LIGHT0, GL_POSITION, light_position);
-    }
-    else
-    {
-        GLfloat light_position[] = {2.0, 3.0, 4.0, 1.0};
-        glLightfv(GL_LIGHT0, GL_POSITION, light_position);
-    }
+    glEnable(GL_LIGHTING);
 
     if (platform.enabled)
     {
@@ -139,7 +122,55 @@ void display()
         glPopMatrix();
     }
 
-    renderCloth();
+    glColor3f(0.7, 0.3, 0.3);
+    cloth->buildMesh(MAX_EDGE);
+    cloth->drawMesh(true);
+}
+
+void display()
+{
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+
+    gluLookAt(
+        0.0, 0.2, 3.0,
+        0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0);
+
+    glRotatef(25, 1, 0, 0);
+    glRotatef(-25, 0, 1, 0);
+
+    const float curtainLight[3] = {2.0f, 1.0f, -2.0f};
+    const float sheetLight[3] = {-2.5f, 4.0f, 1.5f}; // upper left, so shadows show
+    const float *light = lightOverride ? overrideLight : isCurtain ? curtainLight : sheetLight;
+
+    GLfloat light_position[] = {light[0], light[1], light[2], 1.0f};
+    glLightfv(GL_LIGHT0, GL_POSITION, light_position);
+
+    if (fancy)
+    {
+        SceneRenderer::Scene scene = {};
+        scene.cloth = cloth;
+        scene.maxEdgeLength = MAX_EDGE;
+        scene.sphereOn = sphere.enabled;
+        scene.sphereCenter[0] = sphere.center.x;
+        scene.sphereCenter[1] = sphere.center.y;
+        scene.sphereCenter[2] = sphere.center.z;
+        scene.sphereRadius = sphere.radius;
+        scene.floorOn = platform.enabled;
+        scene.floorY = platform.y;
+        scene.floorSize = 5.0f;
+        scene.floorThickness = 0.03f;
+        for (int i = 0; i < 3; i++) scene.lightPos[i] = light[i];
+        renderer.render(scene);
+    }
+    else
+    {
+        renderClassic();
+    }
+
     glutSwapBuffers();
 }
 
@@ -241,6 +272,63 @@ int selfTest(int frames)
     return nonFinite == 0 ? 0 : 1;
 }
 
+// Renders one frame offscreen (4x MSAA) and saves it as a binary PPM image.
+bool saveScreenshot(const char *path, int width, int height)
+{
+    GLuint msFbo, msColor, msDepth, outFbo, outColor;
+
+    glGenRenderbuffers(1, &msColor);
+    glBindRenderbuffer(GL_RENDERBUFFER, msColor);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, width, height);
+    glGenRenderbuffers(1, &msDepth);
+    glBindRenderbuffer(GL_RENDERBUFFER, msDepth);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_DEPTH_COMPONENT24, width, height);
+    glGenFramebuffers(1, &msFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, msFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msColor);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msDepth);
+
+    glGenRenderbuffers(1, &outColor);
+    glBindRenderbuffer(GL_RENDERBUFFER, outColor);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width, height);
+    glGenFramebuffers(1, &outFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, outFbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, outColor);
+
+    int oldW = w, oldH = h;
+    glBindFramebuffer(GL_FRAMEBUFFER, msFbo);
+    reshape(width, height);
+    display();
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, msFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, outFbo);
+    glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    std::vector<unsigned char> pixels((size_t)width * height * 3);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, outFbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &msFbo);
+    glDeleteFramebuffers(1, &outFbo);
+    glDeleteRenderbuffers(1, &msColor);
+    glDeleteRenderbuffers(1, &msDepth);
+    glDeleteRenderbuffers(1, &outColor);
+    reshape(oldW, oldH);
+
+    FILE *f = std::fopen(path, "wb");
+    if (!f) return false;
+    std::fprintf(f, "P6\n%d %d\n255\n", width, height);
+    for (int y = height - 1; y >= 0; y--) // OpenGL rows run bottom-up
+    {
+        std::fwrite(&pixels[(size_t)y * width * 3], 1, (size_t)width * 3, f);
+    }
+    std::fclose(f);
+    std::printf("saved %dx%d screenshot to %s\n", width, height, path);
+    return true;
+}
+
 void keyboard(unsigned char key, int x, int y)
 {
     if (key == 27)
@@ -250,6 +338,11 @@ void keyboard(unsigned char key, int x, int y)
     else if (key == ' ')
     {
         paused = !paused;
+    }
+    else if (key == 'f')
+    {
+        fancy = !fancy;
+        glutPostRedisplay();
     }
     else if (key == 's')
     {
@@ -311,7 +404,8 @@ void keyboard(unsigned char key, int x, int y)
 int main(int argc, char **argv)
 {
     glutInit(&argc, argv);
-    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
+    glutSetOption(GLUT_MULTISAMPLE, 4);
+    glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH | GLUT_MULTISAMPLE);
 
     // Compute shaders need OpenGL 4.3. The compatibility profile keeps the
     // fixed-function lighting and GLUT shapes used for the scene working.
@@ -339,7 +433,9 @@ int main(int argc, char **argv)
 
     init();
 
-    // --selftest [frames] [--no-self-collision]: run headless checks and exit.
+    // --selftest [frames] [options]: run headless checks and exit. Options:
+    //   --curtain, --no-self-collision, --classic, --screenshot file.ppm, --light x y z,
+    //   solver overrides --substeps --iterations --gs-iterations --jacobi --no-gs
     for (int i = 1; i < argc; i++)
     {
         if (std::strcmp(argv[i], "--selftest") == 0)
@@ -380,8 +476,25 @@ int main(int argc, char **argv)
                 {
                     cloth->getParams().jacobiScale = (float)std::atof(argv[k + 1]);
                 }
+                else if (std::strcmp(argv[k], "--classic") == 0)
+                {
+                    fancy = false;
+                }
+                else if (k + 3 < argc && std::strcmp(argv[k], "--light") == 0)
+                {
+                    lightOverride = true;
+                    for (int c = 0; c < 3; c++) overrideLight[c] = (float)std::atof(argv[k + 1 + c]);
+                }
             }
-            return selfTest(frames);
+            int result = selfTest(frames);
+            for (int k = 1; k + 1 < argc; k++)
+            {
+                if (std::strcmp(argv[k], "--screenshot") == 0)
+                {
+                    if (!saveScreenshot(argv[k + 1], 1200, 1200)) result = 1;
+                }
+            }
+            return result;
         }
     }
 
