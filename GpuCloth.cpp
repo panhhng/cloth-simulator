@@ -10,83 +10,42 @@ namespace
 const int LOCAL_SIZE = 16;
 
 // ---------------------------------------------------------------------------
-// Simulation step: one thread per particle.
-// Mirrors Cloth::update / SpringDamper::computeForce /
-// Triangle::computeAerodynamicForce, but gathers forces per particle instead
-// of scattering them per spring / triangle, so no atomics are needed.
+// Shared by the predict and solve passes.
 // ---------------------------------------------------------------------------
-const char *STEP_SRC = R"GLSL(
+const char *SIM_COMMON = R"GLSL(
 layout(local_size_x = 16, local_size_y = 16) in;
-
-layout(std430, binding = 0) readonly  buffer PosIn   { vec4 posIn[];   }; // xyz = pos, w = 1 if fixed
-layout(std430, binding = 1) readonly  buffer VelIn   { vec4 velIn[];   };
-layout(std430, binding = 2) writeonly buffer PosOut  { vec4 posOut[];  };
-layout(std430, binding = 3) writeonly buffer VelOut  { vec4 velOut[];  };
-layout(std430, binding = 4) readonly  buffer InitPos { vec4 initPos[]; };
-layout(std430, binding = 5)           buffer Broken  { uint broken[];  };
 
 uniform int   uRows;
 uniform int   uCols;
-uniform float uDt;
-uniform float uMass;
-uniform vec3  uGravity;
-uniform vec3  uKs;      // structural, shear, bend
-uniform float uKd;
-uniform vec3  uWind;
-uniform float uAirDensity;
-uniform float uDrag;
+uniform float uDt;      // substep length
+uniform float uMass;    // per particle
 
-uniform int   uSphereOn;
-uniform vec3  uSphereCenter;
-uniform vec3  uSphereParams;   // radius, offset, friction
-uniform int   uPlatformOn;
-uniform vec3  uPlatformParams; // y, offset, friction
+int idx(int r, int c) { return r * uCols + c; }
 
 // Neighbour offsets as (row, col). Opposite directions are k and k ^ 1.
-// 0..3 structural, 4..7 shear, 8..11 bend.
+// 0..3 structural (stretch), 4..7 shear, 8..11 bend.
 const ivec2 OFFS[12] = ivec2[12](
     ivec2( 0,  1), ivec2( 0, -1), ivec2( 1,  0), ivec2(-1,  0),
     ivec2( 1,  1), ivec2(-1, -1), ivec2( 1, -1), ivec2(-1,  1),
     ivec2( 0,  2), ivec2( 0, -2), ivec2( 2,  0), ivec2(-2,  0));
+)GLSL";
 
-int idx(int r, int c) { return r * uCols + c; }
+// ---------------------------------------------------------------------------
+// Pass 1, predict: one thread per particle. Applies gravity and aerodynamic
+// drag (gathered from the 6 triangles touching the particle), then moves the
+// particle along its new velocity. Remembers where it started in `prev`.
+// ---------------------------------------------------------------------------
+const char *PREDICT_SRC = R"GLSL(
+layout(std430, binding = 0) readonly  buffer PosIn  { vec4 posIn[];  }; // xyz = pos, w = 1 if fixed
+layout(std430, binding = 1) readonly  buffer VelIn  { vec4 velIn[];  };
+layout(std430, binding = 2) writeonly buffer PosOut { vec4 posOut[]; };
+layout(std430, binding = 3) writeonly buffer VelOut { vec4 velOut[]; };
+layout(std430, binding = 9) writeonly buffer Prev   { vec4 prev[];   };
 
-vec3 springForce(int self, int other, vec3 vSelf, float ks, float kd, int k, inout uint mask)
-{
-    if ((mask & (1u << k)) != 0u) return vec3(0.0);
-
-    // Measure from the lower index to the higher one so both endpoints
-    // compute bit-identical lengths and agree on when the spring tears.
-    int a = min(self, other);
-    int b = max(self, other);
-    vec3 d = posIn[b].xyz - posIn[a].xyz;
-    float len = length(d);
-    if (len == 0.0) return vec3(0.0);
-
-    float restLen = length(initPos[b].xyz - initPos[a].xyz);
-
-    if (len > restLen * 2.0)
-    {
-        mask |= (1u << k);
-        return vec3(0.0);
-    }
-
-    vec3 dir = d / len;
-    if (self == b) dir = -dir; // now points from self towards other
-
-    float maxLen = restLen * 1.25;
-    if (len > maxLen)
-    {
-        return dir * (ks * (maxLen - restLen));
-    }
-
-    vec3 vOther = velIn[other].xyz;
-    // Damping opposes the rate of stretch: (vOther - vSelf) . dir > 0 when the
-    // spring is lengthening, which must pull self towards other.
-    // (The original SpringDamper.cpp had this reversed, which injects energy.)
-    float magnitude = ks * (len - restLen) + kd * dot(vOther - vSelf, dir);
-    return dir * magnitude;
-}
+uniform vec3  uGravity;
+uniform vec3  uWind;
+uniform float uAirDensity;
+uniform float uDrag;
 
 vec3 triForce(int a, int b, int c)
 {
@@ -104,9 +63,6 @@ vec3 triForce(int a, int b, int c)
     // Drag along the normal, opposing the normal component of the relative
     // velocity whichever way the triangle faces:
     //   f = -1/2 rho |v|^2 Cd (area * (v.n)/|v|) n  =  -1/2 rho Cd area |v| (v.n) n
-    // (The original Triangle.cpp used abs(v.n) and skipped one side, so for
-    // triangles facing away from the motion it pushed the cloth *along* its
-    // motion, making it fall faster than gravity.)
     float dp = dot(n, relVel);
     float relLen = length(relVel);
     float magnitude = -0.5 * uAirDensity * uDrag * area * relLen * dp;
@@ -116,7 +72,7 @@ vec3 triForce(int a, int b, int c)
 bool quadValid(int i, int j) { return i >= 0 && j >= 0 && i < uRows - 1 && j < uCols - 1; }
 
 // Quad (i, j) is split into T0 = (i,j) (i,j+1) (i+1,j)
-//                      and T1 = (i,j+1) (i+1,j+1) (i+1,j), as in Cloth::initTris.
+//                      and T1 = (i,j+1) (i+1,j+1) (i+1,j).
 vec3 t0(int i, int j) { return quadValid(i, j) ? triForce(idx(i, j), idx(i, j + 1), idx(i + 1, j)) : vec3(0.0); }
 vec3 t1(int i, int j) { return quadValid(i, j) ? triForce(idx(i, j + 1), idx(i + 1, j + 1), idx(i + 1, j)) : vec3(0.0); }
 
@@ -130,64 +86,217 @@ void main()
     vec4 p4 = posIn[self];
     vec3 p = p4.xyz;
     vec3 v = velIn[self].xyz;
-    bool isFixed = p4.w != 0.0;
 
-    vec3 force = uGravity * uMass;
+    prev[self] = p4;
 
-    uint mask = broken[self];
-    for (int k = 0; k < 12; k++)
+    if (p4.w == 0.0)
     {
-        int rr = r + OFFS[k].x;
-        int cc = c + OFFS[k].y;
-        if (rr < 0 || cc < 0 || rr >= uRows || cc >= uCols) continue;
-
-        float ks = (k < 4) ? uKs.x : (k < 8) ? uKs.y : uKs.z;
-        force += springForce(self, idx(rr, cc), v, ks, uKd, k, mask);
-    }
-    broken[self] = mask;
-
-    // The six triangles that touch this particle.
-    force += t0(r, c) + t0(r, c - 1) + t0(r - 1, c)
-           + t1(r, c - 1) + t1(r - 1, c - 1) + t1(r - 1, c);
-
-    if (!isFixed)
-    {
-        v += force * (1.0 / uMass) * uDt;
+        vec3 force = uGravity * uMass
+                   + t0(r, c) + t0(r, c - 1) + t0(r - 1, c)
+                   + t1(r, c - 1) + t1(r - 1, c - 1) + t1(r - 1, c);
+        v += force * (uDt / uMass);
         p += v * uDt;
     }
-
-    if (uPlatformOn != 0)
+    else
     {
-        float floorY = uPlatformParams.x + uPlatformParams.y;
-        if (p.y < floorY)
-        {
-            p.y = floorY;
-            if (v.y < 0.0) v.y = 0.0;
-            v.xz *= (1.0 - uPlatformParams.z);
-        }
-    }
-
-    if (uSphereOn != 0)
-    {
-        vec3 dir = p - uSphereCenter;
-        float dist = length(dir);
-        float limit = uSphereParams.x + uSphereParams.y;
-        if (dist < limit && dist > 0.0)
-        {
-            vec3 n = dir / dist;
-            p = uSphereCenter + n * limit;
-
-            float vn = dot(v, n);
-            vec3 vNormal = n * vn;
-            vec3 vTangent = v - vNormal;
-            if (vn < 0.0) vNormal = vec3(0.0);
-
-            v = vNormal + (1.0 - uSphereParams.z) * vTangent;
-        }
+        v = vec3(0.0);
     }
 
     posOut[self] = vec4(p, p4.w);
     velOut[self] = vec4(v, 0.0);
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
+// Pass 2a, stretch (Gauss-Seidel): one thread per structural constraint of one
+// colour. Constraints of the same colour share no particle (horizontal springs
+// alternate by column, vertical ones by row), so each thread can move both
+// endpoints in place. Four dispatches - 2 directions x 2 colours - cover every
+// structural spring, each seeing the corrections of the previous ones. This
+// converges much faster than the Jacobi pass, which is why stretch uses it.
+// ---------------------------------------------------------------------------
+const char *STRETCH_SRC = R"GLSL(
+layout(std430, binding = 0)           buffer Pos     { vec4 pos[];     };
+layout(std430, binding = 4) readonly  buffer InitPos { vec4 initPos[]; };
+layout(std430, binding = 5)           buffer Broken  { uint broken[];  };
+
+uniform ivec2 uOff;    // (0,1) horizontal or (1,0) vertical
+uniform int   uColor;  // 0 or 1
+uniform float uCompliance;
+uniform float uTearFactor;
+
+void main()
+{
+    int c = int(gl_GlobalInvocationID.x);
+    int r = int(gl_GlobalInvocationID.y);
+    int rr = r + uOff.x;
+    int cc = c + uOff.y;
+    if (rr >= uRows || cc >= uCols) return;
+    if (((uOff.y == 1 ? c : r) & 1) != uColor) return;
+
+    int a = idx(r, c);
+    int b = idx(rr, cc);
+    int k = (uOff.y == 1) ? 0 : 2; // direction bit from a to b; b to a is k ^ 1
+    if ((broken[a] & (1u << k)) != 0u) return;
+
+    vec4 pa = pos[a];
+    vec4 pb = pos[b];
+    vec3 d = pb.xyz - pa.xyz;
+    float len = length(d);
+    float restLen = length(initPos[b].xyz - initPos[a].xyz);
+
+    if (len > restLen * uTearFactor)
+    {
+        atomicOr(broken[a], 1u << k);
+        atomicOr(broken[b], 1u << (k ^ 1));
+        return;
+    }
+    if (len < 1e-9) return;
+
+    float wa = pa.w != 0.0 ? 0.0 : 1.0 / uMass;
+    float wb = pb.w != 0.0 ? 0.0 : 1.0 / uMass;
+    float alpha = uCompliance / (uDt * uDt);
+    if (wa + wb == 0.0) return;
+
+    vec3 n = d / len;
+    float dLambda = -(len - restLen) / (wa + wb + alpha);
+    pos[a] = vec4(pa.xyz - wa * dLambda * n, pa.w);
+    pos[b] = vec4(pb.xyz + wb * dLambda * n, pb.w);
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
+// Pass 2b, solve: one Jacobi iteration over the XPBD distance constraints.
+// Each particle sums the corrections of its own 12 constraints, reading the
+// neighbours' positions from the previous iteration (ping-pong), so threads
+// never race. The final iteration also resolves the ball and floor and sets
+// velocity = (position - start of substep) / dt.
+// ---------------------------------------------------------------------------
+const char *SOLVE_SRC = R"GLSL(
+layout(std430, binding = 0) readonly  buffer PosIn   { vec4 posIn[];   };
+layout(std430, binding = 2) writeonly buffer PosOut  { vec4 posOut[];  };
+layout(std430, binding = 3)           buffer Vel     { vec4 vel[];     }; // written in the final pass only
+layout(std430, binding = 4) readonly  buffer InitPos { vec4 initPos[]; };
+layout(std430, binding = 5)           buffer Broken  { uint broken[];  };
+layout(std430, binding = 9) readonly  buffer Prev    { vec4 prev[];    };
+
+uniform vec3  uCompliance; // stretch, shear, bend (m/N)
+uniform float uJacobiScale;
+uniform float uTearFactor;
+uniform int   uFinal;
+uniform int   uFirstK; // 4 = skip the structural springs (solved by the stretch pass)
+
+uniform int   uSphereOn;
+uniform vec3  uSphereCenter;
+uniform vec3  uSphereParams;   // radius, offset, friction rate
+uniform int   uPlatformOn;
+uniform vec3  uPlatformParams; // y, offset, friction rate
+
+void main()
+{
+    int c = int(gl_GlobalInvocationID.x);
+    int r = int(gl_GlobalInvocationID.y);
+    if (r >= uRows || c >= uCols) return;
+
+    int self = idx(r, c);
+    vec4 p4 = posIn[self];
+    vec3 p = p4.xyz;
+    bool isFixed = p4.w != 0.0;
+    float wSelf = isFixed ? 0.0 : 1.0 / uMass;
+
+    if (!isFixed)
+    {
+        vec3 corr = vec3(0.0);
+        uint mask = broken[self];
+
+        for (int k = uFirstK; k < 12; k++)
+        {
+            if ((mask & (1u << k)) != 0u) continue;
+
+            int rr = r + OFFS[k].x;
+            int cc = c + OFFS[k].y;
+            if (rr < 0 || cc < 0 || rr >= uRows || cc >= uCols) continue;
+            int other = idx(rr, cc);
+
+            // Measure from the lower index to the higher one so both endpoints
+            // compute bit-identical lengths and agree on when a spring tears.
+            int a = min(self, other);
+            int b = max(self, other);
+            vec3 d = posIn[b].xyz - posIn[a].xyz;
+            float len = length(d);
+            float restLen = length(initPos[b].xyz - initPos[a].xyz);
+
+            if (len > restLen * uTearFactor)
+            {
+                mask |= (1u << k);
+                continue;
+            }
+            if (len < 1e-9) continue;
+
+            // Gradient of C = |x_self - x_other| - rest with respect to x_self.
+            vec3 n = d / len;
+            if (self == a) n = -n;
+
+            float wOther = posIn[other].w != 0.0 ? 0.0 : 1.0 / uMass;
+            float compliance = (k < 4) ? uCompliance.x : (k < 8) ? uCompliance.y : uCompliance.z;
+            float alpha = compliance / (uDt * uDt);
+
+            float dLambda = -(len - restLen) / (wSelf + wOther + alpha);
+            corr += wSelf * dLambda * n;
+        }
+
+        broken[self] = mask;
+        p += uJacobiScale * corr;
+    }
+
+    if (uFinal != 0)
+    {
+        bool onFloor = false;
+        bool onSphere = false;
+        vec3 sphereN = vec3(0.0);
+
+        if (!isFixed && uPlatformOn != 0)
+        {
+            float floorY = uPlatformParams.x + uPlatformParams.y;
+            if (p.y < floorY)
+            {
+                p.y = floorY;
+                onFloor = true;
+            }
+        }
+
+        if (!isFixed && uSphereOn != 0)
+        {
+            vec3 dir = p - uSphereCenter;
+            float dist = length(dir);
+            float limit = uSphereParams.x + uSphereParams.y;
+            if (dist < limit && dist > 0.0)
+            {
+                sphereN = dir / dist;
+                p = uSphereCenter + sphereN * limit;
+                onSphere = true;
+            }
+        }
+
+        vec3 v = isFixed ? vec3(0.0) : (p - prev[self].xyz) / uDt;
+
+        if (onFloor)
+        {
+            if (v.y < 0.0) v.y = 0.0;
+            v.xz *= exp(-uPlatformParams.z * uDt);
+        }
+        if (onSphere)
+        {
+            float vn = dot(v, sphereN);
+            vec3 vNormal = sphereN * max(vn, 0.0);
+            vec3 vTangent = v - sphereN * vn;
+            v = vNormal + vTangent * exp(-uSphereParams.z * uDt);
+        }
+
+        vel[self] = vec4(v, 0.0);
+    }
+
+    posOut[self] = vec4(p, p4.w);
 }
 )GLSL";
 
@@ -432,7 +541,8 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
       wind{1.5f, 0.0f, -1.0f}, // light horizontal breeze, m/s
       mass(p.arealDensity * dist * dist),
       thickness(p.thickness > 0.0f ? p.thickness : dist),
-      current(0)
+      posCur(0),
+      velCur(0)
 {
     // Jittered grid like Cloth::initParticles, with the jitter scaled to the
     // spacing so finer grids don't start out crumpled.
@@ -460,6 +570,7 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
         posBuf[k] = makeBuffer(pos.size() * sizeof(float), pos.data());
         velBuf[k] = makeBuffer(vel.size() * sizeof(float), vel.data());
     }
+    prevBuf = makeBuffer(pos.size() * sizeof(float), pos.data());
     initPosBuf = makeBuffer(pos.size() * sizeof(float), pos.data());
     brokenBuf = makeBuffer(broken.size() * sizeof(GLuint), broken.data());
     vertexBuf = makeBuffer((GLsizeiptr)numQuads * 6 * 8 * sizeof(float), nullptr);
@@ -470,11 +581,19 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
     hashCountBuf = makeBuffer(hashTableSize * sizeof(GLuint), nullptr);
     hashItemsBuf = makeBuffer((GLsizeiptr)hashTableSize * 16 * sizeof(GLuint), nullptr);
 
-    stepProgram = compileCompute(STEP_SRC, "cloth step");
+    predictProgram = compileCompute(PREDICT_SRC, "cloth predict", SIM_COMMON);
+    solveProgram = compileCompute(SOLVE_SRC, "cloth solve", SIM_COMMON);
+    stretchProgram = compileCompute(STRETCH_SRC, "cloth stretch", SIM_COMMON);
     meshProgram = compileCompute(MESH_SRC, "cloth mesh");
     hashProgram = compileCompute(HASH_SRC, "self-collision hash", HASH_COMMON);
     selfProgram = compileCompute(SELF_SRC, "self-collision", HASH_COMMON);
 
+    for (GLuint prog : {predictProgram, solveProgram, stretchProgram})
+    {
+        glProgramUniform1i(prog, glGetUniformLocation(prog, "uRows"), rows);
+        glProgramUniform1i(prog, glGetUniformLocation(prog, "uCols"), cols);
+        glProgramUniform1f(prog, glGetUniformLocation(prog, "uMass"), mass);
+    }
     for (GLuint prog : {hashProgram, selfProgram})
     {
         glProgramUniform1f(prog, glGetUniformLocation(prog, "uCellSize"), thickness);
@@ -489,12 +608,15 @@ GpuCloth::~GpuCloth()
 {
     glDeleteBuffers(2, posBuf);
     glDeleteBuffers(2, velBuf);
+    glDeleteBuffers(1, &prevBuf);
     glDeleteBuffers(1, &initPosBuf);
     glDeleteBuffers(1, &brokenBuf);
     glDeleteBuffers(1, &vertexBuf);
     glDeleteBuffers(1, &hashCountBuf);
     glDeleteBuffers(1, &hashItemsBuf);
-    glDeleteProgram(stepProgram);
+    glDeleteProgram(predictProgram);
+    glDeleteProgram(solveProgram);
+    glDeleteProgram(stretchProgram);
     glDeleteProgram(meshProgram);
     glDeleteProgram(hashProgram);
     glDeleteProgram(selfProgram);
@@ -504,54 +626,103 @@ void GpuCloth::setFixed(int row, int col, bool fixed)
 {
     float w = fixed ? 1.0f : 0.0f;
     GLintptr offset = (GLintptr)((row * cols + col) * 4 + 3) * sizeof(float);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, posBuf[current]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, posBuf[posCur]);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, offset, sizeof(float), &w);
 }
 
-void GpuCloth::update(float delta, int substeps,
+void GpuCloth::update(float frameDt, int substeps,
                       const SphereCollider &sphere, const PlatformCollider &platform)
 {
-    glUseProgram(stepProgram);
+    const float h = frameDt / substeps;
+    const int iterations = params.iterations < 1 ? 1 : params.iterations;
+    const GLint finalLoc = glGetUniformLocation(solveProgram, "uFinal");
 
-    glUniform1i(glGetUniformLocation(stepProgram, "uRows"), rows);
-    glUniform1i(glGetUniformLocation(stepProgram, "uCols"), cols);
-    glUniform1f(glGetUniformLocation(stepProgram, "uDt"), delta);
-    glUniform1f(glGetUniformLocation(stepProgram, "uMass"), mass);
-    glUniform3f(glGetUniformLocation(stepProgram, "uGravity"), 0.0f, params.gravity, 0.0f);
-    glUniform3f(glGetUniformLocation(stepProgram, "uKs"), params.structuralKs, params.shearKs, params.bendKs);
-    glUniform1f(glGetUniformLocation(stepProgram, "uKd"), params.damping);
-    glUniform3f(glGetUniformLocation(stepProgram, "uWind"), wind.x, wind.y, wind.z);
-    glUniform1f(glGetUniformLocation(stepProgram, "uAirDensity"), params.airDensity);
-    glUniform1f(glGetUniformLocation(stepProgram, "uDrag"), params.drag);
+    glProgramUniform1f(predictProgram, glGetUniformLocation(predictProgram, "uDt"), h);
+    glProgramUniform3f(predictProgram, glGetUniformLocation(predictProgram, "uGravity"), 0.0f, params.gravity, 0.0f);
+    glProgramUniform3f(predictProgram, glGetUniformLocation(predictProgram, "uWind"), wind.x, wind.y, wind.z);
+    glProgramUniform1f(predictProgram, glGetUniformLocation(predictProgram, "uAirDensity"), params.airDensity);
+    glProgramUniform1f(predictProgram, glGetUniformLocation(predictProgram, "uDrag"), params.drag);
 
-    glUniform1i(glGetUniformLocation(stepProgram, "uSphereOn"), sphere.enabled ? 1 : 0);
-    glUniform3f(glGetUniformLocation(stepProgram, "uSphereCenter"),
-                sphere.center.x, sphere.center.y, sphere.center.z);
-    glUniform3f(glGetUniformLocation(stepProgram, "uSphereParams"),
-                sphere.radius, sphere.offset, sphere.friction);
-    glUniform1i(glGetUniformLocation(stepProgram, "uPlatformOn"), platform.enabled ? 1 : 0);
-    glUniform3f(glGetUniformLocation(stepProgram, "uPlatformParams"),
-                platform.y, platform.offset, platform.friction);
+    glProgramUniform1f(solveProgram, glGetUniformLocation(solveProgram, "uDt"), h);
+    glProgramUniform3f(solveProgram, glGetUniformLocation(solveProgram, "uCompliance"),
+                       params.stretchCompliance, params.shearCompliance, params.bendCompliance);
+    glProgramUniform1f(solveProgram, glGetUniformLocation(solveProgram, "uJacobiScale"), params.jacobiScale);
+    glProgramUniform1f(solveProgram, glGetUniformLocation(solveProgram, "uTearFactor"), params.tearFactor);
+    glProgramUniform1i(solveProgram, glGetUniformLocation(solveProgram, "uSphereOn"), sphere.enabled ? 1 : 0);
+    glProgramUniform3f(solveProgram, glGetUniformLocation(solveProgram, "uSphereCenter"),
+                       sphere.center.x, sphere.center.y, sphere.center.z);
+    glProgramUniform3f(solveProgram, glGetUniformLocation(solveProgram, "uSphereParams"),
+                       sphere.radius, sphere.offset, sphere.friction);
+    glProgramUniform1i(solveProgram, glGetUniformLocation(solveProgram, "uPlatformOn"), platform.enabled ? 1 : 0);
+    glProgramUniform3f(solveProgram, glGetUniformLocation(solveProgram, "uPlatformParams"),
+                       platform.y, platform.offset, platform.friction);
+
+    glProgramUniform1i(solveProgram, glGetUniformLocation(solveProgram, "uFirstK"), params.gaussSeidelStretch ? 4 : 0);
+
+    glProgramUniform1f(stretchProgram, glGetUniformLocation(stretchProgram, "uDt"), h);
+    glProgramUniform1f(stretchProgram, glGetUniformLocation(stretchProgram, "uCompliance"), params.stretchCompliance);
+    glProgramUniform1f(stretchProgram, glGetUniformLocation(stretchProgram, "uTearFactor"), params.tearFactor);
+    const GLint offLoc = glGetUniformLocation(stretchProgram, "uOff");
+    const GLint colorLoc = glGetUniformLocation(stretchProgram, "uColor");
 
     glProgramUniform1f(selfProgram, glGetUniformLocation(selfProgram, "uFriction"), params.selfFriction);
 
+    const GLuint gx = groupsFor(cols), gy = groupsFor(rows);
+
     for (int s = 0; s < substeps; s++)
     {
-        glUseProgram(stepProgram);
+        // 1. Predict: forces and free motion.
+        glUseProgram(predictProgram);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[velCur]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[1 - posCur]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[1 - velCur]);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, prevBuf);
+        glDispatchCompute(gx, gy, 1);
+        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        posCur = 1 - posCur;
+        velCur = 1 - velCur;
+
+        // 2a. Stretch: Gauss-Seidel over the structural springs, in place.
+        if (params.gaussSeidelStretch)
+        {
+            glUseProgram(stretchProgram);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, initPosBuf);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
+            for (int it = 0; it < params.stretchIterations; it++)
+            {
+                for (int dir = 0; dir < 2; dir++)
+                {
+                    for (int color = 0; color < 2; color++)
+                    {
+                        glUniform2i(offLoc, dir == 0 ? 0 : 1, dir == 0 ? 1 : 0);
+                        glUniform1i(colorLoc, color);
+                        glDispatchCompute(gx, gy, 1);
+                        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    }
+                }
+            }
+        }
+
+        // 2b. Remaining constraints (Jacobi); the last iteration also collides
+        // and sets velocity.
+        glUseProgram(solveProgram);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[velCur]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, initPosBuf);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, prevBuf);
+        for (int it = 0; it < iterations; it++)
+        {
+            glUniform1i(finalLoc, it == iterations - 1 ? 1 : 0);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[1 - posCur]);
+            glDispatchCompute(gx, gy, 1);
+            glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+            posCur = 1 - posCur;
+        }
 
-        int next = 1 - current;
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[current]);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[next]);
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[next]);
-
-        glDispatchCompute(groupsFor(cols), groupsFor(rows), 1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-
-        current = next;
-
+        // 3. Self-collision.
         if (params.selfCollision && (s + 1) % params.selfCollisionInterval == 0)
         {
             selfCollide();
@@ -572,32 +743,35 @@ void GpuCloth::selfCollide()
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
     glUseProgram(hashProgram);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, hashCountBuf);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, hashItemsBuf);
     glDispatchCompute(groups, 1, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
     // Pass 2: resolve contacts into the other half of the ping-pong buffers.
-    int next = 1 - current;
     glUseProgram(selfProgram);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[current]);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[next]);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[next]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[velCur]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[1 - posCur]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[1 - velCur]);
     glDispatchCompute(groups, 1, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    current = next;
+    posCur = 1 - posCur;
+    velCur = 1 - velCur;
 }
 
-void GpuCloth::readPositions(std::vector<float> &out) const
+void GpuCloth::readBuffer(GLuint buf, std::vector<float> &out) const
 {
     out.resize((size_t)numParticles * 4);
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, posBuf[current]);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, buf);
     glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out.size() * sizeof(float), out.data());
 }
+
+void GpuCloth::readPositions(std::vector<float> &out) const { readBuffer(posBuf[posCur], out); }
+void GpuCloth::readRestPositions(std::vector<float> &out) const { readBuffer(initPosBuf, out); }
 
 void GpuCloth::draw(float maxEdgeLength)
 {
@@ -606,7 +780,7 @@ void GpuCloth::draw(float maxEdgeLength)
     glUniform1i(glGetUniformLocation(meshProgram, "uCols"), cols);
     glUniform1f(glGetUniformLocation(meshProgram, "uMaxEdge"), maxEdgeLength);
 
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, vertexBuf);
 
     glDispatchCompute(groupsFor(cols - 1), groupsFor(rows - 1), 1);

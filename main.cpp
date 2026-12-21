@@ -15,9 +15,9 @@ const float SPACING = 0.025f;
 const int SHEET_N = 97;   // 96 * 0.025 = 2.4
 const int CURTAIN_N = 37; // 36 * 0.025 = 0.9
 
-// 150 steps of 0.1 ms = 15 ms of simulated time per update.
-const float DT = 0.0001f;
-const int SUBSTEPS = 150;
+// Each update advances one 60 fps frame, split into XPBD substeps.
+const float FRAME_DT = 1.0f / 60.0f;
+int SUBSTEPS = 20;
 
 // Centred over the ball (x and z from -1.2 to 1.2), so it drapes instead of sliding off.
 GpuCloth *makeSheet() { return new GpuCloth(SHEET_N, SHEET_N, {-1.2f, 0.8f, 1.2f}, SPACING); }
@@ -27,20 +27,33 @@ int h = 600;
 
 bool isCurtain = false;
 bool paused = false;
-const int FRAME_MS = 16; // ~60 fps; each frame advances DT * SUBSTEPS = 15 ms
+const int FRAME_MS = 16; // ~60 fps
 
 GpuCloth::SphereCollider sphere = {
     true,
     {0.0f, -0.15f, 0.0f},
     0.25,
     0.02,
-    0.05};
+    500.0f}; // friction rate (1/s): sliding speed decays as exp(-500 t)
 
 GpuCloth::PlatformCollider platform = {
     true,
     -0.8,
     0.02,
-    0.05};
+    500.0f};
+
+void reshape(int width, int height)
+{
+    if (height < 1) height = 1;
+    w = width;
+    h = height;
+
+    glViewport(0, 0, w, h);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    gluPerspective(45.0, (double)w / h, 0.1, 100.0);
+    glMatrixMode(GL_MODELVIEW);
+}
 
 void init()
 {
@@ -132,7 +145,7 @@ void display()
 
 void update(int value)
 {
-    cloth->update(DT, SUBSTEPS, sphere, platform);
+    cloth->update(FRAME_DT, SUBSTEPS, sphere, platform);
 
     glutPostRedisplay();
 }
@@ -154,7 +167,7 @@ int selfTest(int frames)
     auto t0 = std::chrono::steady_clock::now();
     for (int f = 0; f < frames; f++)
     {
-        cloth->update(DT, SUBSTEPS, sphere, platform);
+        cloth->update(FRAME_DT, SUBSTEPS, sphere, platform);
     }
     glFinish();
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -186,12 +199,45 @@ int selfTest(int frames)
         }
     }
 
+    // Stretch of the structural (horizontal/vertical) springs vs. rest length.
+    std::vector<float> rest;
+    cloth->readRestPositions(rest);
+    double strainSum = 0, strainMax = 0;
+    int springs = 0, over5 = 0;
+    auto dist = [](const float *a, const float *b)
+    {
+        float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    for (int r = 0; r < rows; r++)
+    {
+        for (int c = 0; c < cols; c++)
+        {
+            int i = r * cols + c;
+            for (int j : {c + 1 < cols ? i + 1 : -1, r + 1 < rows ? i + cols : -1})
+            {
+                if (j < 0) continue;
+                double strain = dist(&pos[i * 4], &pos[j * 4]) / dist(&rest[i * 4], &rest[j * 4]) - 1.0;
+                if (strain < 0) continue; // only count stretching
+                strainSum += strain;
+                strainMax = std::fmax(strainMax, strain);
+                if (strain > 0.05) over5++;
+                springs++;
+            }
+        }
+    }
+
+    const ClothParams &cp = cloth->getParams();
+    std::printf("substeps %d  iterations %d  jacobiScale %.2f  gauss-seidel stretch %s x%d\n", SUBSTEPS,
+                cp.iterations, cp.jacobiScale, cp.gaussSeidelStretch ? "on" : "off", cp.stretchIterations);
     std::printf("GPU: %s (OpenGL %s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
     std::printf("self-collision %s | %d frames (%.2f s simulated) in %.0f ms = %.2f ms/frame\n",
-                cloth->getParams().selfCollision ? "ON " : "OFF", frames, frames * DT * SUBSTEPS, ms, ms / frames);
+                cloth->getParams().selfCollision ? "ON " : "OFF", frames, frames * FRAME_DT, ms, ms / frames);
     std::printf("  particles: %d  non-finite: %d  inside ball: %d  touching ball: %d  below floor: %d\n",
                 n, nonFinite, insideBall, onBall, belowFloor);
     std::printf("  non-neighbour pairs closer than half the spacing: %d\n", tooClose);
+    std::printf("  stretched springs: mean %.2f%%  max %.2f%%  over 5%%: %d of %d\n",
+                springs ? 100.0 * strainSum / springs : 0.0, 100.0 * strainMax, over5, springs);
     return nonFinite == 0 ? 0 : 1;
 }
 
@@ -289,6 +335,7 @@ int main(int argc, char **argv)
 
     glutDisplayFunc(display);
     glutKeyboardFunc(keyboard);
+    glutReshapeFunc(reshape);
 
     init();
 
@@ -298,11 +345,40 @@ int main(int argc, char **argv)
         if (std::strcmp(argv[i], "--selftest") == 0)
         {
             int frames = (i + 1 < argc && argv[i + 1][0] != '-') ? std::atoi(argv[i + 1]) : 200;
+            // The curtain scene replaces the cloth, so switch before applying overrides.
+            for (int k = 1; k < argc; k++)
+            {
+                if (std::strcmp(argv[k], "--curtain") == 0)
+                {
+                    keyboard('c', 0, 0);
+                }
+            }
             for (int k = 1; k < argc; k++)
             {
                 if (std::strcmp(argv[k], "--no-self-collision") == 0)
                 {
                     cloth->getParams().selfCollision = false;
+                }
+                // Solver overrides, for tuning.
+                else if (k + 1 < argc && std::strcmp(argv[k], "--substeps") == 0)
+                {
+                    SUBSTEPS = std::atoi(argv[k + 1]);
+                }
+                else if (k + 1 < argc && std::strcmp(argv[k], "--iterations") == 0)
+                {
+                    cloth->getParams().iterations = std::atoi(argv[k + 1]);
+                }
+                else if (std::strcmp(argv[k], "--no-gs") == 0)
+                {
+                    cloth->getParams().gaussSeidelStretch = false;
+                }
+                else if (k + 1 < argc && std::strcmp(argv[k], "--gs-iterations") == 0)
+                {
+                    cloth->getParams().stretchIterations = std::atoi(argv[k + 1]);
+                }
+                else if (k + 1 < argc && std::strcmp(argv[k], "--jacobi") == 0)
+                {
+                    cloth->getParams().jacobiScale = (float)std::atof(argv[k + 1]);
                 }
             }
             return selfTest(frames);
