@@ -106,8 +106,14 @@ public:
     void update(float frameDt, int substeps,
                 const SphereCollider &sphere, const PlatformCollider &platform);
 
-    // Draws the cloth with the current fixed-function state (colour, lighting).
-    void draw(float maxEdgeLength);
+    // Rebuilds the render mesh from the current positions (a compute pass).
+    // Triangles with an edge longer than maxEdgeLength (torn) are hidden.
+    void buildMesh(float maxEdgeLength);
+
+    // Draws the last built mesh. For shaders, vertex attribute 0 = (position, u)
+    // and 1 = (normal, v), with (u, v) the rest-state cloth coordinates in
+    // metres. With fixedFunction, uses the legacy vertex and normal arrays.
+    void drawMesh(bool fixedFunction = false) const;
 
     // Copy particle positions (current, or the initial rest state) back to the
     // CPU as x,y,z,w quadruples. Slow: for tests and debugging only.
@@ -125,6 +131,7 @@ private:
     Vec3 wind;
     float mass; // per particle
     float thickness;
+    float spacing;
 
     // Ping-pong state. Positions and velocities flip independently, so each
     // has its own index of the buffer holding the latest values.

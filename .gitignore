@@ -1,2 +1,5 @@
+build/
 build-win/
 *.exe
+OpenGLProject
+.DS_Store

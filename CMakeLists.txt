@@ -12,15 +12,13 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 # GPU cloth: OpenGL 4.3 compute shaders (Windows / Linux).
-# Windows: vcpkg install freeglut glew   (then configure with the vcpkg toolchain file)
+# Windows: MSYS2 UCRT64 packages gcc cmake ninja freeglut glew (see README.md)
 # Linux:   sudo apt install freeglut3-dev libglew-dev
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 find_package(GLUT REQUIRED)
 
-# The old CPU simulator (Cloth, Particle, SpringDamper, ...) and ray tracer
-# files are kept in the repo for reference but are not part of this build.
-add_executable(OpenGLProject main.cpp GpuCloth.cpp)
+add_executable(OpenGLProject main.cpp GpuCloth.cpp Renderer.cpp)
 
 target_link_libraries(OpenGLProject PRIVATE GLEW::GLEW GLUT::GLUT OpenGL::GL OpenGL::GLU)
 
