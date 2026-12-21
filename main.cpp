@@ -1,22 +1,36 @@
-#include <GLUT/glut.h>
-#include <iostream>
-#include "Cloth.h"
+#include <GL/glew.h>
+#include <GL/freeglut.h>
+#include <cstdio>
+#include <cstdlib>
+#include "GpuCloth.h"
 
-Cloth *cloth = nullptr;
+GpuCloth *cloth = nullptr;
+
+// Same physical size as before (~2.4 m and ~0.9 m), at 4x the resolution.
+const float SPACING = 0.025f;
+const int SHEET_N = 97;   // 96 * 0.025 = 2.4
+const int CURTAIN_N = 37; // 36 * 0.025 = 0.9
+
+// 150 steps of 0.1 ms = 15 ms of simulated time per update.
+const float DT = 0.0001f;
+const int SUBSTEPS = 150;
+
+// Centred over the ball (x and z from -1.2 to 1.2), so it drapes instead of sliding off.
+GpuCloth *makeSheet() { return new GpuCloth(SHEET_N, SHEET_N, {-1.2f, 0.8f, 1.2f}, SPACING); }
 
 int w = 600;
 int h = 600;
 
 bool isCurtain = false;
 
-Cloth::SphereCollider sphere = {
+GpuCloth::SphereCollider sphere = {
     true,
-    Point(0.0, -0.15, 0.0),
+    {0.0f, -0.15f, 0.0f},
     0.25,
     0.02,
     0.05};
 
-Cloth::PlatformCollider platform = {
+GpuCloth::PlatformCollider platform = {
     true,
     -0.8,
     0.02,
@@ -38,6 +52,9 @@ void init()
     glEnable(GL_LIGHT0);
     glEnable(GL_NORMALIZE);
 
+    // Light the back of the cloth correctly when it folds over.
+    glLightModeli(GL_LIGHT_MODEL_TWO_SIDE, GL_TRUE);
+
     GLfloat ambient[] = {0.35, 0.35, 0.35, 1.0};
     GLfloat diffuse[] = {0.9, 0.9, 0.9, 1.0};
     GLfloat specular[] = {0.4, 0.4, 0.4, 1.0};
@@ -48,62 +65,14 @@ void init()
     glLightfv(GL_LIGHT0, GL_SPECULAR, specular);
     glLightfv(GL_LIGHT0, GL_POSITION, light_position);
 
-    cloth = new Cloth(25, 25);
-    cloth->initGrid(Point(-0.9, .8, .1), 0.1);
-}
-
-bool isTriangleValid(Point a, Point b, Point c, float maxEdgeLength)
-{
-    return Vector(a, b).length() < maxEdgeLength &&
-           Vector(b, c).length() < maxEdgeLength &&
-           Vector(c, a).length() < maxEdgeLength;
-}
-
-void renderTriangle(Point a, Point b, Point c)
-{
-    Vector edge1 = b - a;
-    Vector edge2 = c - a;
-    Unit normal = Unit(edge1.cross(edge2));
-
-    glNormal3f(normal.x(), normal.y(), normal.z());
-    glVertex3f(a.x(), a.y(), a.z());
-    glVertex3f(b.x(), b.y(), b.z());
-    glVertex3f(c.x(), c.y(), c.z());
+    cloth = makeSheet();
 }
 
 void renderCloth()
 {
-    Particle ***particles = cloth->getParticles();
-    int rows = cloth->getRows();
-    int cols = cloth->getCols();
-
-    float maxEdgeLength = 0.8;
-
     glColor3f(0.7, 0.3, 0.3);
-    glBegin(GL_TRIANGLES);
-
-    for (int i = 0; i < rows - 1; i++)
-    {
-        for (int j = 0; j < cols - 1; j++)
-        {
-            Point topLeft = particles[i][j]->getPos();
-            Point topRight = particles[i][j + 1]->getPos();
-            Point bottomLeft = particles[i + 1][j]->getPos();
-            Point bottomRight = particles[i + 1][j + 1]->getPos();
-
-            if (isTriangleValid(topLeft, topRight, bottomLeft, maxEdgeLength))
-            {
-                renderTriangle(topLeft, topRight, bottomLeft);
-            }
-
-            if (isTriangleValid(topRight, bottomRight, bottomLeft, maxEdgeLength))
-            {
-                renderTriangle(topRight, bottomRight, bottomLeft);
-            }
-        }
-    }
-
-    glEnd();
+    // Hide triangles stretched past 8x the spacing (torn areas), as before.
+    cloth->draw(SPACING * 8.0f);
 }
 
 void display()
@@ -146,7 +115,7 @@ void display()
     {
         glPushMatrix();
         glColor3f(0.0, 0.45, 1.0);
-        glTranslatef(sphere.center.x(), sphere.center.y(), sphere.center.z());
+        glTranslatef(sphere.center.x, sphere.center.y, sphere.center.z);
         glutSolidSphere(sphere.radius, 40, 40);
         glPopMatrix();
     }
@@ -157,10 +126,7 @@ void display()
 
 void update(int value)
 {
-    for (int i = 0; i < 100; i++)
-    {
-        cloth->update(0.00015, sphere, platform);
-    }
+    cloth->update(DT, SUBSTEPS, sphere, platform);
 
     glutPostRedisplay();
 }
@@ -183,8 +149,7 @@ void keyboard(unsigned char key, int x, int y)
         sphere.enabled = true;
         platform.enabled = true;
 
-        cloth = new Cloth(25, 25);
-        cloth->initGrid(Point(-0.9, .8, .1), 0.1);
+        cloth = makeSheet();
 
         glutPostRedisplay();
     }
@@ -209,13 +174,11 @@ void keyboard(unsigned char key, int x, int y)
             sphere.enabled = false;
             platform.enabled = false;
 
-            cloth = new Cloth(10, 10);
-            cloth->initGrid(Point(-0.5, 0.5, 0.0), 0.1);
+            cloth = new GpuCloth(CURTAIN_N, CURTAIN_N, {-0.5f, 0.5f, 0.0f}, SPACING);
 
-            Particle ***p = cloth->getParticles();
             for (int j = 0; j < cloth->getCols(); j++)
             {
-                p[0][j]->setFixed(true);
+                cloth->setFixed(0, j, true);
             }
         }
         else
@@ -223,8 +186,7 @@ void keyboard(unsigned char key, int x, int y)
             sphere.enabled = true;
             platform.enabled = true;
 
-            cloth = new Cloth(25, 25);
-            cloth->initGrid(Point(-0.9, .8, .1), 0.1);
+            cloth = makeSheet();
         }
 
         glutPostRedisplay();
@@ -236,8 +198,25 @@ int main(int argc, char **argv)
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
 
+    // Compute shaders need OpenGL 4.3. The compatibility profile keeps the
+    // fixed-function lighting and GLUT shapes used for the scene working.
+    glutInitContextVersion(4, 3);
+    glutInitContextProfile(GLUT_COMPATIBILITY_PROFILE);
+
     glutInitWindowSize(w, h);
     glutCreateWindow("Cloth");
+
+    GLenum err = glewInit();
+    if (err != GLEW_OK)
+    {
+        std::fprintf(stderr, "glewInit failed: %s\n", (const char *)glewGetErrorString(err));
+        return 1;
+    }
+    if (!GLEW_VERSION_4_3)
+    {
+        std::fprintf(stderr, "OpenGL 4.3 (compute shaders) is required, got %s\n", (const char *)glGetString(GL_VERSION));
+        return 1;
+    }
 
     glutDisplayFunc(display);
     glutKeyboardFunc(keyboard);
