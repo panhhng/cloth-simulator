@@ -1,7 +1,11 @@
 #include <GL/glew.h>
 #include <GL/freeglut.h>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #include "GpuCloth.h"
 
 GpuCloth *cloth = nullptr;
@@ -22,6 +26,8 @@ int w = 600;
 int h = 600;
 
 bool isCurtain = false;
+bool paused = false;
+const int FRAME_MS = 16; // ~60 fps; each frame advances DT * SUBSTEPS = 15 ms
 
 GpuCloth::SphereCollider sphere = {
     true,
@@ -131,14 +137,77 @@ void update(int value)
     glutPostRedisplay();
 }
 
+void timer(int value)
+{
+    if (!paused)
+    {
+        update(0);
+    }
+    glutTimerFunc(FRAME_MS, timer, 0);
+}
+
+// Headless check on the real GPU: simulates `frames` frames, then reads the
+// particles back and reports timing, collisions and self-intersections.
+int selfTest(int frames)
+{
+    std::vector<float> pos;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int f = 0; f < frames; f++)
+    {
+        cloth->update(DT, SUBSTEPS, sphere, platform);
+    }
+    glFinish();
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    cloth->readPositions(pos);
+    const int rows = cloth->getRows(), cols = cloth->getCols(), n = rows * cols;
+
+    int nonFinite = 0, insideBall = 0, onBall = 0, belowFloor = 0, tooClose = 0;
+    for (int i = 0; i < n; i++)
+    {
+        const float *p = &pos[i * 4];
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) nonFinite++;
+        float dx = p[0] - sphere.center.x, dy = p[1] - sphere.center.y, dz = p[2] - sphere.center.z;
+        float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (sphere.enabled && d < sphere.radius) insideBall++;
+        if (sphere.enabled && d < sphere.radius + sphere.offset + 0.005f) onBall++;
+        if (platform.enabled && p[1] < platform.y) belowFloor++;
+    }
+    // Pairs from different parts of the cloth closer than half the spacing:
+    // a sign that layers have passed through each other.
+    const float minD2 = (SPACING * 0.5f) * (SPACING * 0.5f);
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = i + 1; j < n; j++)
+        {
+            if (std::abs(i / cols - j / cols) <= 2 && std::abs(i % cols - j % cols) <= 2) continue;
+            float dx = pos[i * 4] - pos[j * 4], dy = pos[i * 4 + 1] - pos[j * 4 + 1], dz = pos[i * 4 + 2] - pos[j * 4 + 2];
+            if (dx * dx + dy * dy + dz * dz < minD2) tooClose++;
+        }
+    }
+
+    std::printf("GPU: %s (OpenGL %s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+    std::printf("self-collision %s | %d frames (%.2f s simulated) in %.0f ms = %.2f ms/frame\n",
+                cloth->getParams().selfCollision ? "ON " : "OFF", frames, frames * DT * SUBSTEPS, ms, ms / frames);
+    std::printf("  particles: %d  non-finite: %d  inside ball: %d  touching ball: %d  below floor: %d\n",
+                n, nonFinite, insideBall, onBall, belowFloor);
+    std::printf("  non-neighbour pairs closer than half the spacing: %d\n", tooClose);
+    return nonFinite == 0 ? 0 : 1;
+}
+
 void keyboard(unsigned char key, int x, int y)
 {
     if (key == 27)
     {
         exit(0);
     }
+    else if (key == ' ')
+    {
+        paused = !paused;
+    }
     else if (key == 's')
     {
+        // Single step, handy while paused.
         update(0);
     }
     else if (key == 'r')
@@ -222,6 +291,25 @@ int main(int argc, char **argv)
     glutKeyboardFunc(keyboard);
 
     init();
+
+    // --selftest [frames] [--no-self-collision]: run headless checks and exit.
+    for (int i = 1; i < argc; i++)
+    {
+        if (std::strcmp(argv[i], "--selftest") == 0)
+        {
+            int frames = (i + 1 < argc && argv[i + 1][0] != '-') ? std::atoi(argv[i + 1]) : 200;
+            for (int k = 1; k < argc; k++)
+            {
+                if (std::strcmp(argv[k], "--no-self-collision") == 0)
+                {
+                    cloth->getParams().selfCollision = false;
+                }
+            }
+            return selfTest(frames);
+        }
+    }
+
+    glutTimerFunc(FRAME_MS, timer, 0);
 
     glutMainLoop();
 

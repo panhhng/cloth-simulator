@@ -16,7 +16,6 @@ const int LOCAL_SIZE = 16;
 // of scattering them per spring / triangle, so no atomics are needed.
 // ---------------------------------------------------------------------------
 const char *STEP_SRC = R"GLSL(
-#version 430
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, binding = 0) readonly  buffer PosIn   { vec4 posIn[];   }; // xyz = pos, w = 1 if fixed
@@ -198,7 +197,6 @@ void main()
 // drawn (the same test as isTriangleValid in the old renderer).
 // ---------------------------------------------------------------------------
 const char *MESH_SRC = R"GLSL(
-#version 430
 layout(local_size_x = 16, local_size_y = 16) in;
 
 struct Vertex { vec4 pos; vec4 normal; };
@@ -254,10 +252,134 @@ void main()
 }
 )GLSL";
 
-GLuint compileCompute(const char *src, const char *name)
+// ---------------------------------------------------------------------------
+// Self-collision, pass 1: bucket every particle into a spatial hash grid whose
+// cells are `thickness` wide. Each bucket holds up to BUCKET_SIZE indices.
+// ---------------------------------------------------------------------------
+const char *HASH_COMMON = R"GLSL(
+const uint BUCKET_SIZE = 16u;
+uniform float uCellSize;
+uniform uint  uTableMask;
+
+ivec3 cellOf(vec3 p) { return ivec3(floor(p / uCellSize)); }
+
+uint hashCell(ivec3 c)
 {
+    return ((uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u)) & uTableMask;
+}
+)GLSL";
+
+const char *HASH_SRC = R"GLSL(
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer Pos   { vec4 pos[];       };
+layout(std430, binding = 7)           buffer Count { uint cellCount[]; };
+layout(std430, binding = 8) writeonly buffer Items { uint cellItems[]; };
+
+uniform int uNum;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(uNum)) return;
+
+    uint b = hashCell(cellOf(pos[i].xyz));
+    uint slot = atomicAdd(cellCount[b], 1u);
+    if (slot < BUCKET_SIZE) cellItems[b * BUCKET_SIZE + slot] = i;
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
+// Self-collision, pass 2: push apart particles from different parts of the
+// cloth that are closer than `thickness`, and cancel their approach velocity.
+// Grid neighbours within 2 rows/cols are skipped: springs already handle them.
+// Each particle of a pair moves half the overlap, so the result is symmetric.
+// ---------------------------------------------------------------------------
+const char *SELF_SRC = R"GLSL(
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly  buffer PosIn  { vec4 posIn[];     };
+layout(std430, binding = 1) readonly  buffer VelIn  { vec4 velIn[];     };
+layout(std430, binding = 2) writeonly buffer PosOut { vec4 posOut[];    };
+layout(std430, binding = 3) writeonly buffer VelOut { vec4 velOut[];    };
+layout(std430, binding = 7) readonly  buffer Count  { uint cellCount[]; };
+layout(std430, binding = 8) readonly  buffer Items  { uint cellItems[]; };
+
+uniform int   uNum;
+uniform int   uCols;
+uniform float uThickness;
+uniform float uFriction;
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= uNum) return;
+
+    vec4 p4 = posIn[i];
+    vec3 p = p4.xyz;
+    vec3 v = velIn[i].xyz;
+
+    if (p4.w == 0.0) // fixed particles don't move
+    {
+        int r = i / uCols, c = i % uCols;
+        ivec3 base = cellOf(p);
+        vec3 corr = vec3(0.0);
+        vec3 dv = vec3(0.0);
+
+        for (int dz = -1; dz <= 1; dz++)
+        for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            ivec3 cell = base + ivec3(dx, dy, dz);
+            uint b = hashCell(cell);
+            uint n = min(cellCount[b], BUCKET_SIZE);
+
+            for (uint s = 0u; s < n; s++)
+            {
+                int j = int(cellItems[b * BUCKET_SIZE + s]);
+                if (j == i) continue;
+                if (abs(j / uCols - r) <= 2 && abs(j % uCols - c) <= 2) continue;
+
+                vec3 pj = posIn[j].xyz;
+                if (cellOf(pj) != cell) continue; // another cell sharing this bucket
+
+                vec3 d = p - pj;
+                float dist = length(d);
+                if (dist >= uThickness || dist < 1e-7) continue;
+
+                vec3 nrm = d / dist;
+                corr += nrm * (uThickness - dist) * 0.5;
+
+                vec3 vrel = v - velIn[j].xyz;
+                float vn = dot(vrel, nrm);
+                if (vn < 0.0)
+                {
+                    vec3 vt = vrel - nrm * vn;
+                    dv -= nrm * vn * 0.5 + vt * uFriction * 0.5;
+                }
+            }
+        }
+
+        // Limit the push in dense piles so many contacts can't overshoot.
+        float maxCorr = uThickness * 0.5;
+        float cl = length(corr);
+        if (cl > maxCorr) corr *= maxCorr / cl;
+
+        p += corr;
+        v += dv;
+    }
+
+    posOut[i] = vec4(p, p4.w);
+    velOut[i] = vec4(v, 0.0);
+}
+)GLSL";
+
+// `common` (optional) is inserted after the #version line.
+GLuint compileCompute(const char *src, const char *name, const char *common = nullptr)
+{
+    const char *parts[3] = {"#version 430\n", common ? common : "", src};
     GLuint shader = glCreateShader(GL_COMPUTE_SHADER);
-    glShaderSource(shader, 1, &src, nullptr);
+    glShaderSource(shader, 3, parts, nullptr);
     glCompileShader(shader);
 
     GLint ok = GL_FALSE;
@@ -309,6 +431,7 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
       params(p),
       wind{1.5f, 0.0f, -1.0f}, // light horizontal breeze, m/s
       mass(p.arealDensity * dist * dist),
+      thickness(p.thickness > 0.0f ? p.thickness : dist),
       current(0)
 {
     // Jittered grid like Cloth::initParticles, with the jitter scaled to the
@@ -341,8 +464,25 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
     brokenBuf = makeBuffer(broken.size() * sizeof(GLuint), broken.data());
     vertexBuf = makeBuffer((GLsizeiptr)numQuads * 6 * 8 * sizeof(float), nullptr);
 
+    // Hash table: power of two, ~2 buckets per particle.
+    hashTableSize = 1;
+    while (hashTableSize < (GLuint)numParticles * 2) hashTableSize <<= 1;
+    hashCountBuf = makeBuffer(hashTableSize * sizeof(GLuint), nullptr);
+    hashItemsBuf = makeBuffer((GLsizeiptr)hashTableSize * 16 * sizeof(GLuint), nullptr);
+
     stepProgram = compileCompute(STEP_SRC, "cloth step");
     meshProgram = compileCompute(MESH_SRC, "cloth mesh");
+    hashProgram = compileCompute(HASH_SRC, "self-collision hash", HASH_COMMON);
+    selfProgram = compileCompute(SELF_SRC, "self-collision", HASH_COMMON);
+
+    for (GLuint prog : {hashProgram, selfProgram})
+    {
+        glProgramUniform1f(prog, glGetUniformLocation(prog, "uCellSize"), thickness);
+        glProgramUniform1ui(prog, glGetUniformLocation(prog, "uTableMask"), hashTableSize - 1);
+        glProgramUniform1i(prog, glGetUniformLocation(prog, "uNum"), numParticles);
+    }
+    glProgramUniform1i(selfProgram, glGetUniformLocation(selfProgram, "uCols"), cols);
+    glProgramUniform1f(selfProgram, glGetUniformLocation(selfProgram, "uThickness"), thickness);
 }
 
 GpuCloth::~GpuCloth()
@@ -352,8 +492,12 @@ GpuCloth::~GpuCloth()
     glDeleteBuffers(1, &initPosBuf);
     glDeleteBuffers(1, &brokenBuf);
     glDeleteBuffers(1, &vertexBuf);
+    glDeleteBuffers(1, &hashCountBuf);
+    glDeleteBuffers(1, &hashItemsBuf);
     glDeleteProgram(stepProgram);
     glDeleteProgram(meshProgram);
+    glDeleteProgram(hashProgram);
+    glDeleteProgram(selfProgram);
 }
 
 void GpuCloth::setFixed(int row, int col, bool fixed)
@@ -389,11 +533,14 @@ void GpuCloth::update(float delta, int substeps,
     glUniform3f(glGetUniformLocation(stepProgram, "uPlatformParams"),
                 platform.y, platform.offset, platform.friction);
 
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, initPosBuf);
-    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
+    glProgramUniform1f(selfProgram, glGetUniformLocation(selfProgram, "uFriction"), params.selfFriction);
 
     for (int s = 0; s < substeps; s++)
     {
+        glUseProgram(stepProgram);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, initPosBuf);
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
+
         int next = 1 - current;
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[current]);
@@ -404,9 +551,52 @@ void GpuCloth::update(float delta, int substeps,
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         current = next;
+
+        if (params.selfCollision && (s + 1) % params.selfCollisionInterval == 0)
+        {
+            selfCollide();
+        }
     }
 
     glUseProgram(0);
+}
+
+void GpuCloth::selfCollide()
+{
+    const GLuint groups = (GLuint)((numParticles + 255) / 256);
+
+    // Pass 1: rebuild the spatial hash from the current positions.
+    const GLuint zero = 0;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, hashCountBuf);
+    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    glUseProgram(hashProgram);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, hashCountBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 8, hashItemsBuf);
+    glDispatchCompute(groups, 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    // Pass 2: resolve contacts into the other half of the ping-pong buffers.
+    int next = 1 - current;
+    glUseProgram(selfProgram);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[current]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[current]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, posBuf[next]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, velBuf[next]);
+    glDispatchCompute(groups, 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    current = next;
+}
+
+void GpuCloth::readPositions(std::vector<float> &out) const
+{
+    out.resize((size_t)numParticles * 4);
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, posBuf[current]);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out.size() * sizeof(float), out.data());
 }
 
 void GpuCloth::draw(float maxEdgeLength)

@@ -3,6 +3,8 @@
 
 #include <GL/glew.h>
 
+#include <vector>
+
 // Physical parameters, in SI units. Defaults approximate a light cotton sheet.
 //
 // The integrator is explicit, so stiffness, mass and timestep are linked:
@@ -19,6 +21,16 @@ struct ClothParams
     float gravity = -9.81f;       // m/s^2
     float airDensity = 1.225f;    // kg/m^3
     float drag = 1.0f;
+
+    // Self-collision: particles from different parts of the cloth are kept at
+    // least `thickness` apart. 0 = use the grid spacing.
+    bool selfCollision = true;
+    float thickness = 0.0f;
+    float selfFriction = 0.1f;
+    // Run self-collision every N substeps (it is ~3x the cost of a physics
+    // step). Keep N * dt * max speed well under `thickness`: at dt = 0.1 ms,
+    // 10 substeps of 5 m/s is 5 mm against a 25 mm thickness.
+    int selfCollisionInterval = 10;
 };
 
 // Cloth simulated entirely on the GPU with OpenGL 4.3 compute shaders.
@@ -77,6 +89,12 @@ public:
     // Draws the cloth with the current fixed-function state (colour, lighting).
     void draw(float maxEdgeLength);
 
+    // Copies particle positions back to the CPU as x,y,z,w quadruples
+    // (slow: for tests and debugging only).
+    void readPositions(std::vector<float> &out) const;
+
+    ClothParams &getParams() { return params; }
+
 private:
     int rows, cols;
     int numParticles;
@@ -85,6 +103,7 @@ private:
     ClothParams params;
     Vec3 wind;
     float mass; // per particle
+    float thickness;
 
     // Ping-pong state: index `current` holds the latest positions/velocities.
     GLuint posBuf[2];
@@ -95,8 +114,17 @@ private:
     GLuint brokenBuf;  // per-particle bitmask of torn springs
     GLuint vertexBuf;  // render output: 6 vertices per quad, {vec4 pos, vec4 normal}
 
+    // Self-collision spatial hash: fixed-size buckets of particle indices.
+    GLuint hashCountBuf;
+    GLuint hashItemsBuf;
+    GLuint hashTableSize;
+
     GLuint stepProgram;
     GLuint meshProgram;
+    GLuint hashProgram;
+    GLuint selfProgram;
+
+    void selfCollide();
 };
 
 #endif
