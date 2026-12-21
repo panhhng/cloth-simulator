@@ -42,8 +42,11 @@ vec3 toGamma(vec3 c)  { return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)); }
 float shadowFactor(vec3 worldPos, vec3 n)
 {
     vec3 L = normalize(uLightPos - worldPos);
-    vec3 nl = dot(n, L) >= 0.0 ? n : -n;       // offset towards the light
-    vec4 c = uLightVP * vec4(worldPos + nl * 0.006, 1.0);
+    // Offset the lookup towards the light so a surface doesn't shadow itself.
+    // Along L rather than along +-n: flipping n where the cloth turns edge-on
+    // to the light made the shadow switch on and off in ragged patches.
+    float edgeOn = 1.0 - abs(dot(n, L));
+    vec4 c = uLightVP * vec4(worldPos + L * (0.006 + 0.012 * edgeOn), 1.0);
     vec3 p = c.xyz / c.w * 0.5 + 0.5;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThan(p, vec3(1.0)))) return 1.0;
 
@@ -67,6 +70,26 @@ float sphereOcclusion(vec3 p, vec3 n)
 }
 
 vec3 ambient(vec3 n) { return mix(GROUND_AMBIENT, SKY_AMBIENT, n.y * 0.5 + 0.5); }
+
+// Studio backdrop: darker overhead, lighter towards the horizon. Things fade
+// into it with distance, which hides the edge of the floor.
+const vec3 BACKDROP_TOP     = vec3(0.20, 0.23, 0.28);
+const vec3 BACKDROP_HORIZON = vec3(0.58, 0.60, 0.62);
+const float FOG_START = 4.0;
+const float FOG_END   = 14.0;
+
+vec3 backdrop(vec3 dir)
+{
+    float t = pow(clamp(dir.y, 0.0, 1.0), 0.6);
+    return toLinear(mix(BACKDROP_HORIZON, BACKDROP_TOP, t));
+}
+
+vec3 applyFog(vec3 color, vec3 worldPos)
+{
+    vec3 d = worldPos - uCameraPos;
+    float f = smoothstep(FOG_START, FOG_END, length(d));
+    return mix(color, backdrop(normalize(d)), f);
+}
 )GLSL";
 
 // ---------------------------------------------------------------------------
@@ -93,6 +116,7 @@ uniform vec3  uColor;
 uniform float uSpecular;
 uniform float uShininess;
 uniform int   uReceiveSphereAO;
+uniform int   uTiles; // 1 = stone tiles with grout lines (the floor)
 
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
@@ -106,6 +130,21 @@ void main()
     vec3 H = normalize(L + V);
 
     vec3 albedo = toLinear(uColor);
+    if (uTiles != 0)
+    {
+        const float TILE = 0.6, GROUT = 0.006;
+        vec2 g = vWorldPos.xz / TILE;
+        vec2 cell = floor(g);
+        vec2 f = fract(g);
+        float h = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
+        albedo *= 0.82 + 0.3 * h; // each tile a slightly different shade
+
+        vec2 fw = fwidth(g);
+        float gw = GROUT / TILE;
+        vec2 inside = smoothstep(vec2(gw) - fw, vec2(gw) + fw, f)
+                    * (1.0 - smoothstep(vec2(1.0 - gw) - fw, vec2(1.0 - gw) + fw, f));
+        albedo = mix(albedo * 0.45, albedo, inside.x * inside.y);
+    }
     float shadow = shadowFactor(vWorldPos, N);
     float ao = uReceiveSphereAO != 0 ? sphereOcclusion(vWorldPos, N) : 1.0;
 
@@ -114,7 +153,7 @@ void main()
 
     vec3 color = albedo * ambient(N) * ao
                + (albedo * diff + vec3(spec)) * LIGHT_COLOR * shadow;
-    fragColor = vec4(toGamma(color), 1.0);
+    fragColor = vec4(toGamma(applyFog(color, vWorldPos)), 1.0);
 }
 )GLSL";
 
@@ -140,8 +179,9 @@ void main()
 )GLSL";
 
 const char *CLOTH_FS = R"GLSL(
-uniform vec3  uColorA;          // gingham dye colour
-uniform vec3  uColorB;          // undyed thread colour
+uniform int   uPattern;         // 0 gingham, 1 solid, 2 twill
+uniform vec3  uColorA;          // dye colour
+uniform vec3  uColorB;          // second thread colour
 uniform float uCheckSize;       // gingham check, metres
 uniform float uThreadsPerMeter; // fine weave, fades out when too small to see
 uniform float uWrap;            // soft "wrap" diffuse: light reaches past the terminator
@@ -185,15 +225,37 @@ float weave(vec2 uv)
     return mix(0.97, pattern, visible);
 }
 
+// Twill (denim): dyed warp over light weft in diagonal ribs. From a distance
+// the ribs average out to a mottled mix of the two colours.
+vec3 twill(vec2 uv)
+{
+    vec2 g = uv * uThreadsPerMeter;
+    float rib = 0.5 + 0.5 * sin((g.x + g.y) * PI * 0.5);
+    vec2 fw = fwidth(g);
+    float visible = clamp(1.5 - 2.0 * max(fw.x, fw.y), 0.0, 1.0);
+    float mottle = fract(sin(dot(floor(uv * 25.0), vec2(12.9898, 78.233))) * 43758.5453);
+    return mix(uColorA, uColorB, mix(0.25, rib * 0.5, visible) + 0.06 * (mottle - 0.5));
+}
+
+vec3 fabricColor(vec2 uv)
+{
+    if (uPattern == 0) return gingham(uv);
+    if (uPattern == 2) return twill(uv);
+    return uColorA;
+}
+
 void main()
 {
-    vec3 N = normalize(vWorldNormal);
-    if (!gl_FrontFacing) N = -N; // two-sided: shade the side we are looking at
-
     vec3 L = normalize(uLightPos - vWorldPos);
     vec3 V = normalize(uCameraPos - vWorldPos);
 
-    vec3 albedo = toLinear(gingham(vUV)) * weave(vUV);
+    // Two-sided: shade the side we are looking at. Decide by the smooth normal,
+    // not gl_FrontFacing: on fine wrinkles a triangle's winding can disagree
+    // with its interpolated normal, which flipped patches dark.
+    vec3 N = normalize(vWorldNormal);
+    if (dot(N, V) < 0.0) N = -N;
+
+    vec3 albedo = toLinear(fabricColor(vUV)) * weave(vUV);
     float shadow = shadowFactor(vWorldPos, N);
     float ao = sphereOcclusion(vWorldPos, N);
 
@@ -207,7 +269,34 @@ void main()
     vec3 color = albedo * ambient(N) * ao
                + albedo * (diff + trans) * LIGHT_COLOR * shadow
                + mix(albedo, vec3(1.0), 0.5) * sheen * LIGHT_COLOR;
-    fragColor = vec4(toGamma(color), 1.0);
+    fragColor = vec4(toGamma(applyFog(color, vWorldPos)), 1.0);
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
+// Backdrop: one full-screen triangle; the colour depends on the view direction
+// through each pixel, so it stays put as the camera orbits.
+// ---------------------------------------------------------------------------
+const char *SKY_VS = R"GLSL(
+out vec2 vNdc;
+void main()
+{
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0;
+    vNdc = p;
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)GLSL";
+
+const char *SKY_FS = R"GLSL(
+uniform mat4 uInvViewProj;
+in vec2 vNdc;
+out vec4 fragColor;
+void main()
+{
+    vec4 nearP = uInvViewProj * vec4(vNdc, -1.0, 1.0);
+    vec4 farP  = uInvViewProj * vec4(vNdc,  1.0, 1.0);
+    vec3 dir = normalize(farP.xyz / farP.w - nearP.xyz / nearP.w);
+    fragColor = vec4(toGamma(backdrop(dir)), 1.0);
 }
 )GLSL";
 
@@ -267,6 +356,33 @@ void mul4(const float *a, const float *b, float *out)
     }
 }
 
+// General 4x4 inverse (column-major); returns false if singular.
+bool invert4(const float *m, float *out)
+{
+    float inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+
+    float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (det == 0.0f) return false;
+    for (int i = 0; i < 16; i++) out[i] = inv[i] / det;
+    return true;
+}
+
 // Translation followed by axis-aligned scale, column-major.
 void translateScale(float tx, float ty, float tz, float sx, float sy, float sz, float *m)
 {
@@ -289,6 +405,7 @@ SceneRenderer::~SceneRenderer()
     glDeleteTextures(1, &shadowTex);
     glDeleteProgram(solidProgram);
     glDeleteProgram(clothProgram);
+    glDeleteProgram(skyProgram);
 }
 
 void SceneRenderer::init()
@@ -321,15 +438,24 @@ void SceneRenderer::init()
 
     solidProgram = linkProgram(SOLID_VS, SOLID_FS, "solid");
     clothProgram = linkProgram(CLOTH_VS, CLOTH_FS, "cloth");
+    skyProgram = linkProgram(SKY_VS, SKY_FS, "backdrop");
 
-    // Fabric look: red gingham cotton.
-    glProgramUniform3f(clothProgram, loc(clothProgram, "uColorA"), 0.72f, 0.10f, 0.10f);
-    glProgramUniform3f(clothProgram, loc(clothProgram, "uColorB"), 0.92f, 0.89f, 0.84f);
-    glProgramUniform1f(clothProgram, loc(clothProgram, "uCheckSize"), 0.08f);
-    glProgramUniform1f(clothProgram, loc(clothProgram, "uThreadsPerMeter"), 120.0f);
-    glProgramUniform1f(clothProgram, loc(clothProgram, "uWrap"), 0.15f);
-    glProgramUniform1f(clothProgram, loc(clothProgram, "uSheen"), 0.45f);
-    glProgramUniform1f(clothProgram, loc(clothProgram, "uTranslucency"), 0.6f);
+    // Default look: red gingham cotton.
+    Fabric cotton = {Fabric::GINGHAM, {0.72f, 0.10f, 0.10f}, {0.92f, 0.89f, 0.84f},
+                     0.08f, 120.0f, 0.15f, 0.45f, 0.6f};
+    setFabric(cotton);
+}
+
+void SceneRenderer::setFabric(const Fabric &f)
+{
+    glProgramUniform1i(clothProgram, loc(clothProgram, "uPattern"), (int)f.pattern);
+    glProgramUniform3fv(clothProgram, loc(clothProgram, "uColorA"), 1, f.colorA);
+    glProgramUniform3fv(clothProgram, loc(clothProgram, "uColorB"), 1, f.colorB);
+    glProgramUniform1f(clothProgram, loc(clothProgram, "uCheckSize"), f.checkSize);
+    glProgramUniform1f(clothProgram, loc(clothProgram, "uThreadsPerMeter"), f.threadsPerMeter);
+    glProgramUniform1f(clothProgram, loc(clothProgram, "uWrap"), f.wrap);
+    glProgramUniform1f(clothProgram, loc(clothProgram, "uSheen"), f.sheen);
+    glProgramUniform1f(clothProgram, loc(clothProgram, "uTranslucency"), f.translucency);
 }
 
 void SceneRenderer::renderShadowMap(const Scene &scene)
@@ -413,6 +539,21 @@ void SceneRenderer::render(const Scene &scene)
     glBindFramebuffer(GL_FRAMEBUFFER, prevFbo);
     glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
 
+    // Backdrop, behind everything.
+    float proj[16], viewProj[16], invViewProj[16];
+    glGetFloatv(GL_PROJECTION_MATRIX, proj);
+    mul4(proj, view, viewProj);
+    if (invert4(viewProj, invViewProj))
+    {
+        glUseProgram(skyProgram);
+        glUniformMatrix4fv(loc(skyProgram, "uInvViewProj"), 1, GL_FALSE, invViewProj);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
+
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, shadowTex);
 
@@ -431,6 +572,7 @@ void SceneRenderer::render(const Scene &scene)
         glUniform1f(loc(solidProgram, "uSpecular"), 0.05f);
         glUniform1f(loc(solidProgram, "uShininess"), 16.0f);
         glUniform1i(loc(solidProgram, "uReceiveSphereAO"), 1);
+        glUniform1i(loc(solidProgram, "uTiles"), 1);
 
         glPushMatrix();
         glTranslatef(0.0f, scene.floorY, 0.0f);
@@ -448,6 +590,7 @@ void SceneRenderer::render(const Scene &scene)
         glUniform1f(loc(solidProgram, "uSpecular"), 0.5f);
         glUniform1f(loc(solidProgram, "uShininess"), 64.0f);
         glUniform1i(loc(solidProgram, "uReceiveSphereAO"), 0);
+        glUniform1i(loc(solidProgram, "uTiles"), 0);
 
         glPushMatrix();
         glTranslatef(scene.sphereCenter[0], scene.sphereCenter[1], scene.sphereCenter[2]);

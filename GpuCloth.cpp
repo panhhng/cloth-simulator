@@ -19,6 +19,14 @@ uniform int   uRows;
 uniform int   uCols;
 uniform float uDt;      // substep length
 uniform float uMass;    // per particle
+// Grabbing moves a small patch of particles rigidly with the mouse:
+// grabOffset[i].xyz is particle i's offset from the grab point, w = 1 if it
+// belongs to the patch. Spreading the pull over a patch keeps it from tearing.
+layout(std430, binding = 10) readonly buffer GrabOffset { vec4 grabOffset[]; };
+uniform int   uGrabActive;
+uniform vec3  uGrabPos;
+
+bool grabbed(int i) { return uGrabActive != 0 && grabOffset[i].w != 0.0; }
 
 int idx(int r, int c) { return r * uCols + c; }
 
@@ -89,7 +97,11 @@ void main()
 
     prev[self] = p4;
 
-    if (p4.w == 0.0)
+    if (grabbed(self))
+    {
+        p = uGrabPos + grabOffset[self].xyz;
+    }
+    else if (p4.w == 0.0)
     {
         vec3 force = uGravity * uMass
                    + t0(r, c) + t0(r, c - 1) + t0(r - 1, c)
@@ -153,8 +165,8 @@ void main()
     }
     if (len < 1e-9) return;
 
-    float wa = pa.w != 0.0 ? 0.0 : 1.0 / uMass;
-    float wb = pb.w != 0.0 ? 0.0 : 1.0 / uMass;
+    float wa = (pa.w != 0.0 || grabbed(a)) ? 0.0 : 1.0 / uMass;
+    float wb = (pb.w != 0.0 || grabbed(b)) ? 0.0 : 1.0 / uMass;
     float alpha = uCompliance / (uDt * uDt);
     if (wa + wb == 0.0) return;
 
@@ -202,9 +214,10 @@ void main()
     vec4 p4 = posIn[self];
     vec3 p = p4.xyz;
     bool isFixed = p4.w != 0.0;
-    float wSelf = isFixed ? 0.0 : 1.0 / uMass;
+    bool isGrabbed = grabbed(self);
+    float wSelf = (isFixed || isGrabbed) ? 0.0 : 1.0 / uMass;
 
-    if (!isFixed)
+    if (wSelf != 0.0)
     {
         vec3 corr = vec3(0.0);
         uint mask = broken[self];
@@ -237,7 +250,7 @@ void main()
             vec3 n = d / len;
             if (self == a) n = -n;
 
-            float wOther = posIn[other].w != 0.0 ? 0.0 : 1.0 / uMass;
+            float wOther = (posIn[other].w != 0.0 || grabbed(other)) ? 0.0 : 1.0 / uMass;
             float compliance = (k < 4) ? uCompliance.x : (k < 8) ? uCompliance.y : uCompliance.z;
             float alpha = compliance / (uDt * uDt);
 
@@ -255,7 +268,7 @@ void main()
         bool onSphere = false;
         vec3 sphereN = vec3(0.0);
 
-        if (!isFixed && uPlatformOn != 0)
+        if (wSelf != 0.0 && uPlatformOn != 0)
         {
             float floorY = uPlatformParams.x + uPlatformParams.y;
             if (p.y < floorY)
@@ -265,7 +278,7 @@ void main()
             }
         }
 
-        if (!isFixed && uSphereOn != 0)
+        if (wSelf != 0.0 && uSphereOn != 0)
         {
             vec3 dir = p - uSphereCenter;
             float dist = length(dir);
@@ -278,7 +291,7 @@ void main()
             }
         }
 
-        vec3 v = isFixed ? vec3(0.0) : (p - prev[self].xyz) / uDt;
+        vec3 v = (isFixed && !isGrabbed) ? vec3(0.0) : (p - prev[self].xyz) / uDt;
 
         if (onFloor)
         {
@@ -301,6 +314,67 @@ void main()
 )GLSL";
 
 // ---------------------------------------------------------------------------
+// Cut: one thread per particle. Marks as broken every spring of the particle
+// whose screen-space projection crosses the cut segment. Both endpoints test
+// the spring with the same (lower index, higher index) order, so they agree.
+// ---------------------------------------------------------------------------
+const char *CUT_SRC = R"GLSL(
+layout(std430, binding = 0) readonly buffer Pos    { vec4 pos[];    };
+layout(std430, binding = 5)          buffer Broken { uint broken[]; };
+
+uniform mat4 uViewProj;
+uniform vec2 uViewport;
+uniform vec4 uSegment; // x0, y0, x1, y1 in pixels, y up
+
+bool toScreen(vec3 p, out vec2 s)
+{
+    vec4 c = uViewProj * vec4(p, 1.0);
+    s = (c.xy / c.w * 0.5 + 0.5) * uViewport;
+    return c.w > 0.0;
+}
+
+float cross2(vec2 a, vec2 b) { return a.x * b.y - a.y * b.x; }
+
+bool segmentsCross(vec2 p1, vec2 p2, vec2 q1, vec2 q2)
+{
+    vec2 r = p2 - p1, s = q2 - q1;
+    float d = cross2(r, s);
+    if (abs(d) < 1e-9) return false;
+    float t = cross2(q1 - p1, s) / d;
+    float u = cross2(q1 - p1, r) / d;
+    return t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0;
+}
+
+void main()
+{
+    int c = int(gl_GlobalInvocationID.x);
+    int r = int(gl_GlobalInvocationID.y);
+    if (r >= uRows || c >= uCols) return;
+
+    int self = idx(r, c);
+    uint mask = broken[self];
+
+    for (int k = 0; k < 12; k++)
+    {
+        int rr = r + OFFS[k].x;
+        int cc = c + OFFS[k].y;
+        if (rr < 0 || cc < 0 || rr >= uRows || cc >= uCols) continue;
+        int other = idx(rr, cc);
+
+        vec2 sa, sb;
+        bool okA = toScreen(pos[min(self, other)].xyz, sa);
+        bool okB = toScreen(pos[max(self, other)].xyz, sb);
+        if (okA && okB && segmentsCross(sa, sb, uSegment.xy, uSegment.zw))
+        {
+            mask |= 1u << k;
+        }
+    }
+
+    broken[self] = mask;
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
 // Mesh build: one thread per quad, writes 6 vertices with smooth normals.
 // pos.w and normal.w carry the (u, v) texture coordinates: the particle's
 // rest-state position on the cloth, in metres.
@@ -314,6 +388,7 @@ struct Vertex { vec4 pos; vec4 normal; };
 
 layout(std430, binding = 0) readonly  buffer Pos  { vec4 pos[]; };
 layout(std430, binding = 6) writeonly buffer Mesh { Vertex verts[]; };
+layout(std430, binding = 5) readonly  buffer Broken { uint broken[]; };
 
 uniform int   uRows;
 uniform int   uCols;
@@ -334,12 +409,17 @@ vec3 vertexNormal(ivec2 rc)
     return len > 0.0 ? n / len : vec3(0.0, 1.0, 0.0);
 }
 
-void emitTri(int base, ivec2 ia, ivec2 ib, ivec2 ic)
+// True if the spring from particle rc in neighbour direction k is broken
+// (k as in the solver: 0 = +col, 2 = +row, 6 = +row -col).
+bool isBroken(ivec2 rc, int k) { return (broken[rc.x * uCols + rc.y] & (1u << k)) != 0u; }
+
+void emitTri(int base, ivec2 ia, ivec2 ib, ivec2 ic, bool edgeBroken)
 {
     vec3 a = P(ia.x, ia.y), b = P(ib.x, ib.y), c = P(ic.x, ic.y);
     vec3 na = vertexNormal(ia), nb = vertexNormal(ib), nc = vertexNormal(ic);
 
-    bool ok = distance(a, b) < uMaxEdge && distance(b, c) < uMaxEdge && distance(c, a) < uMaxEdge;
+    bool ok = !edgeBroken &&
+              distance(a, b) < uMaxEdge && distance(b, c) < uMaxEdge && distance(c, a) < uMaxEdge;
     if (!ok) { b = a; c = a; } // collapse torn triangles so they are not drawn
 
     vec2 ta = vec2(ia.y, ia.x) * uSpacing;
@@ -363,8 +443,10 @@ void main()
     ivec2 br = ivec2(i + 1, j + 1);
 
     int base = (i * (uCols - 1) + j) * 6;
-    emitTri(base,     tl, tr, bl);
-    emitTri(base + 3, tr, br, bl);
+    // Each triangle is hidden as soon as one of its three edges is cut or torn.
+    bool diag = isBroken(tr, 6); // tr - bl, shared by both triangles
+    emitTri(base,     tl, tr, bl, diag || isBroken(tl, 0) || isBroken(tl, 2));
+    emitTri(base + 3, tr, br, bl, diag || isBroken(tr, 2) || isBroken(bl, 0));
 }
 )GLSL";
 
@@ -425,6 +507,8 @@ uniform int   uNum;
 uniform int   uCols;
 uniform float uThickness;
 uniform float uFriction;
+uniform int   uGrabActive;
+layout(std430, binding = 10) readonly buffer GrabOffset { vec4 grabOffset[]; };
 
 void main()
 {
@@ -435,7 +519,8 @@ void main()
     vec3 p = p4.xyz;
     vec3 v = velIn[i].xyz;
 
-    if (p4.w == 0.0) // fixed particles don't move
+    bool isGrabbed = uGrabActive != 0 && grabOffset[i].w != 0.0;
+    if (p4.w == 0.0 && !isGrabbed) // fixed and grabbed particles don't move
     {
         int r = i / uCols, c = i % uCols;
         ivec3 base = cellOf(p);
@@ -581,6 +666,7 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
     prevBuf = makeBuffer(pos.size() * sizeof(float), pos.data());
     initPosBuf = makeBuffer(pos.size() * sizeof(float), pos.data());
     brokenBuf = makeBuffer(broken.size() * sizeof(GLuint), broken.data());
+    grabOffsetBuf = makeBuffer(vel.size() * sizeof(float), vel.data()); // zeros: nothing grabbed
     vertexBuf = makeBuffer((GLsizeiptr)numQuads * 6 * 8 * sizeof(float), nullptr);
 
     // Hash table: power of two, ~2 buckets per particle.
@@ -592,11 +678,12 @@ GpuCloth::GpuCloth(int r, int c, const Vec3 &startPos, float dist, const ClothPa
     predictProgram = compileCompute(PREDICT_SRC, "cloth predict", SIM_COMMON);
     solveProgram = compileCompute(SOLVE_SRC, "cloth solve", SIM_COMMON);
     stretchProgram = compileCompute(STRETCH_SRC, "cloth stretch", SIM_COMMON);
+    cutProgram = compileCompute(CUT_SRC, "cloth cut", SIM_COMMON);
     meshProgram = compileCompute(MESH_SRC, "cloth mesh");
     hashProgram = compileCompute(HASH_SRC, "self-collision hash", HASH_COMMON);
     selfProgram = compileCompute(SELF_SRC, "self-collision", HASH_COMMON);
 
-    for (GLuint prog : {predictProgram, solveProgram, stretchProgram})
+    for (GLuint prog : {predictProgram, solveProgram, stretchProgram, cutProgram})
     {
         glProgramUniform1i(prog, glGetUniformLocation(prog, "uRows"), rows);
         glProgramUniform1i(prog, glGetUniformLocation(prog, "uCols"), cols);
@@ -619,12 +706,14 @@ GpuCloth::~GpuCloth()
     glDeleteBuffers(1, &prevBuf);
     glDeleteBuffers(1, &initPosBuf);
     glDeleteBuffers(1, &brokenBuf);
+    glDeleteBuffers(1, &grabOffsetBuf);
     glDeleteBuffers(1, &vertexBuf);
     glDeleteBuffers(1, &hashCountBuf);
     glDeleteBuffers(1, &hashItemsBuf);
     glDeleteProgram(predictProgram);
     glDeleteProgram(solveProgram);
     glDeleteProgram(stretchProgram);
+    glDeleteProgram(cutProgram);
     glDeleteProgram(meshProgram);
     glDeleteProgram(hashProgram);
     glDeleteProgram(selfProgram);
@@ -675,11 +764,27 @@ void GpuCloth::update(float frameDt, int substeps,
 
     glProgramUniform1f(selfProgram, glGetUniformLocation(selfProgram, "uFriction"), params.selfFriction);
 
+    for (GLuint prog : {predictProgram, solveProgram, stretchProgram, selfProgram})
+    {
+        glProgramUniform1i(prog, glGetUniformLocation(prog, "uGrabActive"), grabIndex >= 0 ? 1 : 0);
+    }
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 10, grabOffsetBuf);
+    const GLint grabPosLoc = glGetUniformLocation(predictProgram, "uGrabPos");
+
     const GLuint gx = groupsFor(cols), gy = groupsFor(rows);
 
     for (int s = 0; s < substeps; s++)
     {
-        // 1. Predict: forces and free motion.
+        // 1. Predict: forces and free motion. A grabbed particle moves along
+        // the straight line from last frame's mouse target to this one's.
+        if (grabIndex >= 0)
+        {
+            float t = (float)(s + 1) / substeps;
+            glProgramUniform3f(predictProgram, grabPosLoc,
+                               grabFrom.x + (grabTo.x - grabFrom.x) * t,
+                               grabFrom.y + (grabTo.y - grabFrom.y) * t,
+                               grabFrom.z + (grabTo.z - grabFrom.z) * t);
+        }
         glUseProgram(predictProgram);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, velBuf[velCur]);
@@ -738,6 +843,69 @@ void GpuCloth::update(float frameDt, int substeps,
     }
 
     glUseProgram(0);
+    grabFrom = grabTo;
+}
+
+void GpuCloth::setParams(const ClothParams &p)
+{
+    params = p;
+    mass = p.arealDensity * spacing * spacing;
+    for (GLuint prog : {predictProgram, solveProgram, stretchProgram, cutProgram})
+    {
+        glProgramUniform1f(prog, glGetUniformLocation(prog, "uMass"), mass);
+    }
+}
+
+void GpuCloth::grab(int index, const Vec3 &target)
+{
+    if (index != grabIndex)
+    {
+        // New grab: the patch is every particle within GRAB_RADIUS grid steps
+        // of the picked one; each keeps its current offset from it.
+        const int GRAB_RADIUS = 3;
+        std::vector<float> pos;
+        readPositions(pos);
+        const float *c = &pos[index * 4];
+        const int r0 = index / cols, c0 = index % cols;
+
+        std::vector<float> offsets((size_t)numParticles * 4, 0.0f);
+        for (int r = r0 - GRAB_RADIUS; r <= r0 + GRAB_RADIUS; r++)
+        {
+            for (int cc = c0 - GRAB_RADIUS; cc <= c0 + GRAB_RADIUS; cc++)
+            {
+                if (r < 0 || cc < 0 || r >= rows || cc >= cols) continue;
+                if ((r - r0) * (r - r0) + (cc - c0) * (cc - c0) > GRAB_RADIUS * GRAB_RADIUS) continue;
+                int i = r * cols + cc;
+                for (int k = 0; k < 3; k++) offsets[i * 4 + k] = pos[i * 4 + k] - c[k];
+                offsets[i * 4 + 3] = 1.0f;
+            }
+        }
+        glBindBuffer(GL_SHADER_STORAGE_BUFFER, grabOffsetBuf);
+        glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, offsets.size() * sizeof(float), offsets.data());
+
+        grabFrom = {c[0], c[1], c[2]};
+        grabIndex = index;
+    }
+    grabTo = target;
+}
+
+void GpuCloth::release()
+{
+    grabIndex = -1;
+}
+
+void GpuCloth::cut(const float viewProj[16], float viewportW, float viewportH,
+                   float x0, float y0, float x1, float y1)
+{
+    glUseProgram(cutProgram);
+    glUniformMatrix4fv(glGetUniformLocation(cutProgram, "uViewProj"), 1, GL_FALSE, viewProj);
+    glUniform2f(glGetUniformLocation(cutProgram, "uViewport"), viewportW, viewportH);
+    glUniform4f(glGetUniformLocation(cutProgram, "uSegment"), x0, y0, x1, y1);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
+    glDispatchCompute(groupsFor(cols), groupsFor(rows), 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    glUseProgram(0);
 }
 
 void GpuCloth::selfCollide()
@@ -794,6 +962,7 @@ void GpuCloth::buildMesh(float maxEdgeLength)
 
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, posBuf[posCur]);
     glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, vertexBuf);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, brokenBuf);
 
     glDispatchCompute(groupsFor(cols - 1), groupsFor(rows - 1), 1);
     glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
